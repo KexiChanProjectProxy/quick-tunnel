@@ -1,18 +1,22 @@
-// Package metrics keeps the process's counters and serves them in the
-// Prometheus text format. It has no dependencies; the set of series is small
-// and fixed.
+// Package metrics keeps the process-wide counters of the tunnel and serves
+// them, with whatever collectors the server adds, in the Prometheus format.
+//
+// Only the server serves metrics. The client counts the same events, but
+// reports its state to the server in STATS frames instead of listening on a
+// port of its own.
 package metrics
 
 import (
-	"fmt"
-	"io"
 	"net/http"
 	"net/http/pprof"
-	"sort"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/collectors"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
+	"github.com/KexiChanProjectProxy/quick-tunnel/internal/compress"
 )
 
 // Counter is a monotonically increasing value.
@@ -25,7 +29,7 @@ func (c *Counter) Load() int64 { return c.v.Load() }
 // Histogram counts observations in fixed buckets of seconds.
 type Histogram struct {
 	bounds  []float64
-	buckets []atomic.Int64
+	buckets []atomic.Int64 // cumulative: bucket i counts observations <= bounds[i]
 	count   atomic.Int64
 	sumNs   atomic.Int64
 }
@@ -46,8 +50,7 @@ func (h *Histogram) Observe(d time.Duration) {
 	h.sumNs.Add(int64(d))
 }
 
-// Process-wide series. Labels are kept out to keep this small; per-client
-// pool state is exported through gauge callbacks.
+// Process-wide series.
 var (
 	HandshakeOK        Counter
 	HandshakeFailed    Counter
@@ -65,103 +68,114 @@ var (
 	HTTPUpgradeRejects Counter
 )
 
-// GaugeFunc reports labelled values when metrics are scraped.
-type GaugeFunc func() []Sample
+// NewRegistry returns a registry with this process's Go runtime and process
+// collectors, the counters above, the zstd codec counts, and extra.
+func NewRegistry(extra ...prometheus.Collector) *prometheus.Registry {
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(
+		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
+		// The default Go collector reads runtime/metrics, without stopping
+		// the world.
+		collectors.NewGoCollector(),
+		counters{},
+		zstdCollector{},
+	)
+	reg.MustRegister(extra...)
+	return reg
+}
 
-// Sample is one labelled value.
-type Sample struct {
-	Labels map[string]string
-	Value  float64
+type counterDef struct {
+	desc *prometheus.Desc
+	c    *Counter
+}
+
+func def(name, help string, c *Counter) counterDef {
+	return counterDef{prometheus.NewDesc(name, help, nil, nil), c}
 }
 
 var (
-	gaugeMu sync.Mutex
-	gauges  = map[string]gaugeEntry{}
+	counterDefs = []counterDef{
+		def("qt_handshakes_ok_total", "Noise handshakes completed.", &HandshakeOK),
+		def("qt_handshakes_failed_total", "Noise handshakes failed or rejected.", &HandshakeFailed),
+		def("qt_streams_opened_total", "Streams opened.", &StreamsOpened),
+		def("qt_streams_failed_total", "Streams whose OPEN was refused or timed out.", &StreamsFailed),
+		def("qt_streams_aborted_total", "Streams ended with RST.", &StreamsAborted),
+		def("qt_conns_reused_total", "Streams placed on a connection that carried a stream before.", &ConnsReused),
+		def("qt_conns_broken_total", "Work connections closed after a stream instead of reused.", &ConnsBroken),
+		def("qt_pool_waits_total", "Streams that waited for a work connection.", &PoolWaits),
+		def("qt_pool_timeouts_total", "User connections refused for lack of a work connection.", &PoolTimeouts),
+		def("qt_need_conns_sent_total", "NEED_CONNS requests sent to clients.", &NeedConnsSent),
+		def("qt_bytes_sent_total", "Stream bytes read from local sockets.", &BytesSent),
+		def("qt_bytes_received_total", "Stream bytes written to local sockets.", &BytesReceived),
+		def("qt_httpupgrade_rejects_total", "HTTP requests that did not match the upgrade.", &HTTPUpgradeRejects),
+	}
+	openLatencyDesc = prometheus.NewDesc("qt_open_latency_seconds",
+		"Time from a user connection to its OPEN_ACK.", nil, nil)
 )
 
-type gaugeEntry struct {
-	help string
-	fn   GaugeFunc
-}
+type counters struct{}
 
-// RegisterGauge adds or replaces a gauge.
-func RegisterGauge(name, help string, fn GaugeFunc) {
-	gaugeMu.Lock()
-	gauges[name] = gaugeEntry{help, fn}
-	gaugeMu.Unlock()
-}
-
-// Write writes every series in the Prometheus text format.
-func Write(w io.Writer) {
-	counter := func(name, help string, c *Counter) {
-		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, c.Load())
+func (counters) Describe(ch chan<- *prometheus.Desc) {
+	for _, d := range counterDefs {
+		ch <- d.desc
 	}
-	counter("qt_handshakes_ok_total", "Noise handshakes completed.", &HandshakeOK)
-	counter("qt_handshakes_failed_total", "Noise handshakes failed or rejected.", &HandshakeFailed)
-	counter("qt_streams_opened_total", "Streams opened.", &StreamsOpened)
-	counter("qt_streams_failed_total", "Streams whose OPEN was refused or timed out.", &StreamsFailed)
-	counter("qt_streams_aborted_total", "Streams ended with RST.", &StreamsAborted)
-	counter("qt_conns_reused_total", "Streams placed on a connection that carried a stream before.", &ConnsReused)
-	counter("qt_conns_broken_total", "Work connections closed after a stream instead of reused.", &ConnsBroken)
-	counter("qt_pool_waits_total", "Streams that waited for a work connection.", &PoolWaits)
-	counter("qt_pool_timeouts_total", "User connections refused for lack of a work connection.", &PoolTimeouts)
-	counter("qt_need_conns_sent_total", "NEED_CONNS requests sent to clients.", &NeedConnsSent)
-	counter("qt_bytes_sent_total", "Stream bytes read from local sockets.", &BytesSent)
-	counter("qt_bytes_received_total", "Stream bytes written to local sockets.", &BytesReceived)
-	counter("qt_httpupgrade_rejects_total", "HTTP requests that did not match the upgrade.", &HTTPUpgradeRejects)
+	ch <- openLatencyDesc
+}
 
+func (counters) Collect(ch chan<- prometheus.Metric) {
+	for _, d := range counterDefs {
+		ch <- prometheus.MustNewConstMetric(d.desc, prometheus.CounterValue, float64(d.c.Load()))
+	}
 	h := OpenLatency
-	fmt.Fprintf(w, "# HELP qt_open_latency_seconds Time from a user connection to its OPEN_ACK.\n# TYPE qt_open_latency_seconds histogram\n")
+	buckets := make(map[float64]uint64, len(h.bounds))
 	for i, b := range h.bounds {
-		fmt.Fprintf(w, "qt_open_latency_seconds_bucket{le=\"%g\"} %d\n", b, h.buckets[i].Load())
+		buckets[b] = uint64(h.buckets[i].Load())
 	}
-	fmt.Fprintf(w, "qt_open_latency_seconds_bucket{le=\"+Inf\"} %d\n", h.count.Load())
-	fmt.Fprintf(w, "qt_open_latency_seconds_sum %g\nqt_open_latency_seconds_count %d\n",
-		time.Duration(h.sumNs.Load()).Seconds(), h.count.Load())
-
-	gaugeMu.Lock()
-	names := make([]string, 0, len(gauges))
-	for n := range gauges {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	entries := make([]gaugeEntry, len(names))
-	for i, n := range names {
-		entries[i] = gauges[n]
-	}
-	gaugeMu.Unlock()
-	for i, name := range names {
-		fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s gauge\n", name, entries[i].help, name)
-		for _, s := range entries[i].fn() {
-			fmt.Fprintf(w, "%s%s %g\n", name, formatLabels(s.Labels), s.Value)
-		}
-	}
+	ch <- prometheus.MustNewConstHistogram(openLatencyDesc, uint64(h.count.Load()),
+		time.Duration(h.sumNs.Load()).Seconds(), buckets)
 }
 
-func formatLabels(l map[string]string) string {
-	if len(l) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(l))
-	for k := range l {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	parts := make([]string, len(keys))
-	for i, k := range keys {
-		v := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`).Replace(l[k])
-		parts[i] = k + `="` + v + `"`
-	}
-	return "{" + strings.Join(parts, ",") + "}"
+var (
+	zstdEncodersDesc = prometheus.NewDesc("qt_zstd_encoders",
+		"zstd encoders by level and state: active in a stream, or idle in the pool. Each holds about 1.3 MiB.",
+		[]string{"level", "state"}, nil)
+	zstdDecodersDesc = prometheus.NewDesc("qt_zstd_decoders",
+		"zstd decoders by state: active in a stream, or idle in the pool.",
+		[]string{"state"}, nil)
+	zstdEncodersCreatedDesc = prometheus.NewDesc("qt_zstd_encoders_created_total",
+		"zstd encoders built because none was idle in the pool.", []string{"level"}, nil)
+	zstdDecodersCreatedDesc = prometheus.NewDesc("qt_zstd_decoders_created_total",
+		"zstd decoders built because none was idle in the pool.", nil, nil)
+)
+
+type zstdCollector struct{}
+
+func (zstdCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- zstdEncodersDesc
+	ch <- zstdDecodersDesc
+	ch <- zstdEncodersCreatedDesc
+	ch <- zstdDecodersCreatedDesc
 }
 
-// Handler serves /metrics and, when withPprof, /debug/pprof/.
-func Handler(withPprof bool) http.Handler {
+func (zstdCollector) Collect(ch chan<- prometheus.Metric) {
+	st := compress.ReadStats()
+	for _, e := range st.Encoders {
+		l := e.Level.String()
+		ch <- prometheus.MustNewConstMetric(zstdEncodersDesc, prometheus.GaugeValue, float64(e.Active), l, "active")
+		ch <- prometheus.MustNewConstMetric(zstdEncodersDesc, prometheus.GaugeValue, float64(e.Idle), l, "idle")
+		ch <- prometheus.MustNewConstMetric(zstdEncodersCreatedDesc, prometheus.CounterValue, float64(e.Created), l)
+	}
+	ch <- prometheus.MustNewConstMetric(zstdDecodersDesc, prometheus.GaugeValue, float64(st.DecActive), "active")
+	ch <- prometheus.MustNewConstMetric(zstdDecodersDesc, prometheus.GaugeValue, float64(st.DecIdle), "idle")
+	ch <- prometheus.MustNewConstMetric(zstdDecodersCreatedDesc, prometheus.CounterValue, float64(st.DecCreated))
+}
+
+// Handler serves reg at /metrics and, when withPprof, this process's
+// profiles at /debug/pprof/. Profiles are taken only when requested; the
+// memory profile keeps the runtime's default sampling rate.
+func Handler(reg *prometheus.Registry, withPprof bool) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-		Write(w)
-	})
+	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{}))
 	if withPprof {
 		mux.HandleFunc("/debug/pprof/", pprof.Index)
 		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)

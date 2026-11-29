@@ -176,3 +176,32 @@ func BenchmarkStreamMemory(b *testing.B) {
 		dec.Close()
 	}
 }
+
+func TestCodecStats(t *testing.T) {
+	before := ReadStats()
+	enc, err := NewEncoder(LevelBetter, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := NewDecoder(bytes.NewReader(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mid := ReadStats()
+	if got := mid.Encoders[LevelBetter].Active - before.Encoders[LevelBetter].Active; got != 1 {
+		t.Fatalf("active encoders grew by %d, want 1", got)
+	}
+	if got := mid.DecActive - before.DecActive; got != 1 {
+		t.Fatalf("active decoders grew by %d, want 1", got)
+	}
+	_ = enc.Close()
+	PutEncoder(LevelBetter, enc)
+	PutDecoder(dec)
+	after := ReadStats()
+	if after.Encoders[LevelBetter].Active != before.Encoders[LevelBetter].Active || after.DecActive != before.DecActive {
+		t.Fatalf("codecs still active after their return: %+v", after)
+	}
+	if after.Encoders[LevelBetter].Idle == 0 || after.DecIdle == 0 {
+		t.Fatalf("returned codecs not idle in the pool: %+v", after)
+	}
+}

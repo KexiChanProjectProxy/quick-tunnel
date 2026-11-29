@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/compress"
@@ -23,6 +24,21 @@ type Options struct {
 	// either, the connection is closed instead of reused.
 	DrainTimeout time.Duration
 	DrainBytes   int64
+	// Stats, when not nil, receives the stream's counts as it runs, so
+	// long streams show up in metrics before they end. Several streams
+	// may share one.
+	Stats *Stats
+}
+
+// Stats counts the bytes and the zstd work of streams. Raw bytes are those
+// read from and written to the local socket; wire bytes are the DATA bodies
+// of streams with zstd on. Sent is the local → peer direction.
+type Stats struct {
+	RawSent, RawReceived   atomic.Int64
+	WireSent, WireReceived atomic.Int64
+	// EncodeNanos and DecodeNanos are the time spent in the zstd encoder
+	// and decoder, not counting the tunnel's reads and writes.
+	EncodeNanos, DecodeNanos atomic.Int64
 }
 
 const (
@@ -68,7 +84,10 @@ func Relay(c *Conn, serial uint32, local net.Conn, opt Options) Result {
 	if opt.DrainBytes <= 0 {
 		opt.DrainBytes = DefaultDrainBytes
 	}
-	r := &relay{c: c, serial: serial, local: local, opt: opt, upDone: make(chan struct{})}
+	if opt.Stats == nil {
+		opt.Stats = new(Stats)
+	}
+	r := &relay{c: c, serial: serial, local: local, opt: opt, st: opt.Stats, upDone: make(chan struct{})}
 	go r.uplink()
 	r.downlink()
 	<-r.upDone
@@ -90,6 +109,7 @@ type relay struct {
 	serial uint32
 	local  net.Conn
 	opt    Options
+	st     *Stats
 
 	upDone chan struct{}
 	sent   int64 // written by uplink before upDone closes
@@ -185,6 +205,7 @@ func (r *relay) uplinkPlain() (bool, error) {
 		n, rerr := r.local.Read(buf[proto.BodyOffset : proto.BodyOffset+proto.MaxBody])
 		if n > 0 {
 			r.sent += int64(n)
+			r.st.RawSent.Add(int64(n))
 			if err := r.c.WritePrepared(buf, proto.TypeData, r.serial, n); err != nil {
 				return false, err
 			}
@@ -198,7 +219,7 @@ func (r *relay) uplinkPlain() (bool, error) {
 func (r *relay) uplinkZstd() (bool, error) {
 	bp := secure.GetFrameBuffer()
 	defer secure.PutFrameBuffer(bp)
-	cw := &chunkWriter{c: r.c, serial: r.serial, buf: *bp}
+	cw := &chunkWriter{c: r.c, serial: r.serial, buf: *bp, st: r.st}
 	enc, err := compress.NewEncoder(r.opt.Level, cw)
 	if err != nil {
 		return false, err
@@ -212,12 +233,15 @@ func (r *relay) uplinkZstd() (bool, error) {
 		n, rerr := r.local.Read(rbuf)
 		if n > 0 {
 			r.sent += int64(n)
+			r.st.RawSent.Add(int64(n))
+			start, net0 := time.Now(), cw.netNanos
 			if _, err := enc.Write(rbuf[:n]); err != nil {
 				return false, errors.Join(cw.err, err)
 			}
 			if err := enc.Flush(); err != nil {
 				return false, errors.Join(cw.err, err)
 			}
+			r.st.EncodeNanos.Add(int64(time.Since(start)) - (cw.netNanos - net0))
 			if err := cw.Flush(); err != nil {
 				return false, err
 			}
@@ -228,9 +252,11 @@ func (r *relay) uplinkZstd() (bool, error) {
 			}
 			// Close writes the final block, which lets the peer's decoder
 			// end cleanly at our EOF.
+			start, net0 := time.Now(), cw.netNanos
 			if err := enc.Close(); err != nil {
 				return false, errors.Join(cw.err, err)
 			}
+			r.st.EncodeNanos.Add(int64(time.Since(start)) - (cw.netNanos - net0))
 			return true, cw.Flush()
 		}
 	}
@@ -243,6 +269,10 @@ type chunkWriter struct {
 	buf    []byte
 	n      int
 	err    error
+	st     *Stats
+	// netNanos is the time spent writing frames, which the uplink takes
+	// out of the encoder's time.
+	netNanos int64
 }
 
 func (w *chunkWriter) Write(p []byte) (int, error) {
@@ -267,7 +297,10 @@ func (w *chunkWriter) Flush() error {
 	if w.err != nil || w.n == 0 {
 		return w.err
 	}
+	start := time.Now()
 	w.err = w.c.WritePrepared(w.buf, proto.TypeData, w.serial, w.n)
+	w.netNanos += int64(time.Since(start))
+	w.st.WireSent.Add(int64(w.n))
 	w.n = 0
 	return w.err
 }
@@ -299,9 +332,19 @@ func (r *relay) downlink() {
 			// Aborting: discard raw frames, the decoder is no use now.
 			src = fr
 		}
+		decoding := src != io.Reader(fr)
+		var start time.Time
+		var net0 int64
+		if decoding {
+			start, net0 = time.Now(), fr.netNanos
+		}
 		n, err := src.Read(buf)
+		if decoding {
+			r.st.DecodeNanos.Add(int64(time.Since(start)) - (fr.netNanos - net0))
+		}
 		if n > 0 && !dead {
 			r.received += int64(n)
+			r.st.RawReceived.Add(int64(n))
 			if _, werr := r.local.Write(buf[:n]); werr != nil {
 				r.abortLocal()
 			}
@@ -423,6 +466,9 @@ type frameReader struct {
 	term    byte
 	err     error
 	drained int64
+	// netNanos is the time spent reading frames, which the downlink takes
+	// out of the decoder's time.
+	netNanos int64
 }
 
 var errPeerReset = errors.New("stream reset by peer")
@@ -444,7 +490,14 @@ func (f *frameReader) Read(p []byte) (int, error) {
 		case proto.TypeRST:
 			return 0, errPeerReset
 		}
+		var start time.Time
+		if r.opt.Zstd {
+			start = time.Now()
+		}
 		typ, serial, body, err := r.c.ReadFrame()
+		if r.opt.Zstd {
+			f.netNanos += int64(time.Since(start))
+		}
 		if err != nil {
 			if errors.Is(err, os.ErrDeadlineExceeded) {
 				r.mu.Lock()
@@ -484,6 +537,9 @@ func (f *frameReader) Read(p []byte) (int, error) {
 				}
 			}
 			f.cur = body
+			if r.opt.Zstd {
+				r.st.WireReceived.Add(int64(len(body)))
+			}
 		case proto.TypeEOF, proto.TypeRST:
 			f.term = typ
 			r.mu.Lock()

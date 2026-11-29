@@ -40,12 +40,15 @@ type session struct {
 	seq      uint64
 	lastNeed time.Time
 	proxies  map[string]*proxy
+	report   *proto.ClientStats // the client's last STATS
+	reportAt time.Time
 }
 
 type proxy struct {
 	spec  proto.ProxySpec
 	level compress.Level
 	ln    net.Listener
+	stats *proxyStats // nil for internal proxies
 }
 
 type waiter struct{ ch chan *workConn }
@@ -102,6 +105,15 @@ func (ss *session) run(reg proto.Register) {
 				return
 			}
 		case proto.TypePong:
+		case proto.TypeStats:
+			var st proto.ClientStats
+			if err := json.Unmarshal(body, &st); err != nil {
+				ss.log.Debug("bad STATS", "err", err)
+				continue
+			}
+			ss.mu.Lock()
+			ss.report, ss.reportAt = &st, time.Now()
+			ss.mu.Unlock()
 		default:
 			ss.log.Warn("unexpected frame on the control connection", "type", proto.TypeName(typ))
 			return
@@ -153,7 +165,7 @@ func (ss *session) addProxy(spec proto.ProxySpec) error {
 		ss.srv.releasePort(ss, spec.RemotePort)
 		return err
 	}
-	p := &proxy{spec: spec, level: level, ln: ln}
+	p := &proxy{spec: spec, level: level, ln: ln, stats: ss.srv.proxyStatsFor(ss.client.Name, spec, level)}
 	ss.mu.Lock()
 	if ss.closed {
 		ss.mu.Unlock()
@@ -343,7 +355,7 @@ func (ss *session) probeLoop() {
 
 // addWorkConn adopts a new work connection once its first frame proves the
 // client holds the session keys.
-func (ss *session) addWorkConn(sc *secure.Conn, path string) {
+func (ss *session) addWorkConn(sc *secure.Conn, path string, in ingress) {
 	_ = sc.SetReadDeadline(time.Now().Add(firstFrameTimeout))
 	typ, _, body, err := sc.ReadFrame()
 	_ = sc.SetReadDeadline(time.Time{})
@@ -362,7 +374,8 @@ func (ss *session) addWorkConn(sc *secure.Conn, path string) {
 		return
 	}
 	ss.seq++
-	wc := &workConn{Conn: stream.NewConn(sc, ss.seq, path), sess: ss}
+	wc := &workConn{Conn: stream.NewConn(sc, ss.seq, path), sess: ss, in: in}
+	ss.srv.countWorkAccept(ss.client.Name, path, in)
 	ss.conns[wc] = struct{}{}
 	ss.lastNeed = time.Time{} // a new connection: allow the next NEED_CONNS at once
 	ss.mu.Unlock()
@@ -372,7 +385,14 @@ func (ss *session) addWorkConn(sc *secure.Conn, path string) {
 }
 
 func (ss *session) handleUser(user net.Conn, p *proxy) {
+	p.stats.userStart()
 	if err := ss.openStream(user, p); err != nil {
+		p.stats.userEnd()
+		if errors.Is(err, errRefused) {
+			p.stats.Refused.Add(1)
+		} else {
+			p.stats.Unplaced.Add(1)
+		}
 		ss.log.Warn("refusing user connection", "proxy", p.spec.Name, "user", user.RemoteAddr().String(), "err", err)
 		_ = user.Close()
 	}

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -76,6 +77,43 @@ var (
 	decoders = make(chan *zstd.Decoder, poolCap)
 )
 
+// Codec counts, for metrics. Active counts the codecs handed out and not
+// yet given back; a codec dropped instead of pooled leaves active too.
+var (
+	encActive, encCreated [numLevels]atomic.Int64
+	decActive, decCreated atomic.Int64
+)
+
+// LevelStats describes the encoders of one level.
+type LevelStats struct {
+	Level                 Level
+	Active, Idle, Created int64
+}
+
+// Stats describes the codecs of the process.
+type Stats struct {
+	Encoders                       [numLevels]LevelStats
+	DecActive, DecIdle, DecCreated int64
+}
+
+// Levels lists every level, for metrics.
+func Levels() []Level { return []Level{LevelFastest, LevelDefault, LevelBetter} }
+
+// ReadStats snapshots the codec counts.
+func ReadStats() Stats {
+	var s Stats
+	for l := range numLevels {
+		s.Encoders[l] = LevelStats{
+			Level:   l,
+			Active:  encActive[l].Load(),
+			Idle:    int64(len(encoders[l])),
+			Created: encCreated[l].Load(),
+		}
+	}
+	s.DecActive, s.DecIdle, s.DecCreated = decActive.Load(), int64(len(decoders)), decCreated.Load()
+	return s
+}
+
 func init() {
 	for i := range encoders {
 		encoders[i] = make(chan *zstd.Encoder, poolCap)
@@ -91,10 +129,11 @@ func NewEncoder(level Level, w io.Writer) (*zstd.Encoder, error) {
 	select {
 	case enc := <-encoders[level]:
 		enc.Reset(w)
+		encActive[level].Add(1)
 		return enc, nil
 	default:
 	}
-	return zstd.NewWriter(w,
+	enc, err := zstd.NewWriter(w,
 		zstd.WithEncoderLevel(level.encoderLevel()),
 		zstd.WithWindowSize(Window),
 		// Encode and write each block synchronously in Write and Flush;
@@ -105,6 +144,11 @@ func NewEncoder(level Level, w io.Writer) (*zstd.Encoder, error) {
 		// The AEAD already authenticates every byte.
 		zstd.WithEncoderCRC(false),
 	)
+	if err == nil {
+		encCreated[level].Add(1)
+		encActive[level].Add(1)
+	}
+	return enc, err
 }
 
 // PutEncoder returns an encoder to the pool for level. It drops the
@@ -116,6 +160,7 @@ func PutEncoder(level Level, enc *zstd.Encoder) {
 	if level < 0 || level >= numLevels {
 		level = LevelFastest
 	}
+	encActive[level].Add(-1)
 	enc.Reset(io.Discard)
 	select {
 	case encoders[level] <- enc:
@@ -129,12 +174,14 @@ func NewDecoder(r io.Reader) (*zstd.Decoder, error) {
 	select {
 	case dec := <-decoders:
 		if err := dec.Reset(r); err != nil {
+			dec.Close()
 			return nil, err
 		}
+		decActive.Add(1)
 		return dec, nil
 	default:
 	}
-	return zstd.NewReader(r,
+	dec, err := zstd.NewReader(r,
 		// Decode synchronously in Read: no goroutines, no read-ahead
 		// beyond the block being returned.
 		zstd.WithDecoderConcurrency(1),
@@ -142,6 +189,11 @@ func NewDecoder(r io.Reader) (*zstd.Decoder, error) {
 		zstd.WithDecoderMaxWindow(Window),
 		zstd.WithDecoderMaxMemory(64<<20),
 	)
+	if err == nil {
+		decCreated.Add(1)
+		decActive.Add(1)
+	}
+	return dec, err
 }
 
 // PutDecoder parks a decoder in the pool.
@@ -149,6 +201,7 @@ func PutDecoder(dec *zstd.Decoder) {
 	if dec == nil {
 		return
 	}
+	decActive.Add(-1)
 	if err := dec.Reset(nil); err != nil {
 		dec.Close()
 		return

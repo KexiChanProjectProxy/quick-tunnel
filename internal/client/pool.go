@@ -179,6 +179,7 @@ func (p *pool) dialOne() {
 	p.dialing--
 	if err != nil {
 		p.failures++
+		p.ss.c.dialFails[p.path.Name].Add(1)
 		p.nextDial = time.Now().Add(min(time.Duration(1<<min(p.failures, 5))*time.Second, maxBackoff))
 		p.mu.Unlock()
 		p.ss.unreserve()
@@ -422,14 +423,17 @@ func (w *cwork) serve(serial uint32, ob proto.OpenBody, log *slog.Logger) bool {
 		status = proto.AckNoProxy
 		log.Warn("OPEN for an unknown proxy", "proxy", ob.Proxy)
 	} else {
+		pc := p.ss.c.proxyStats[px.Name]
 		lc, err := p.ss.dialLocal(p.ss.ctx, px)
 		if err != nil {
+			pc.localFails.Add(1)
 			status = proto.AckDialFailed
 			log.Warn("local dial failed", "proxy", px.Name, "local", px.Local, "err", err)
 		} else {
 			local = lc
 			opts := p.ss.c.cfg.Stream
 			opts.Zstd, opts.Level = px.Zstd, px.ZstdLevel
+			opts.Stats = &pc.stream
 			relayLocal = func() stream.Result { return stream.Relay(w.Conn, serial, lc, opts) }
 		}
 	}

@@ -17,6 +17,7 @@ const maxDialFailures = 3
 type workConn struct {
 	*stream.Conn
 	sess *session
+	in   ingress
 
 	mu      sync.Mutex
 	dead    bool
@@ -172,7 +173,13 @@ func (wc *workConn) run() {
 
 			o := opts
 			o.Zstd, o.Level = po.proxy.spec.Zstd, po.proxy.level
+			ps := po.proxy.stats
+			if ps != nil {
+				ps.Opened.Add(1)
+				o.Stats = &ps.Stream
+			}
 			res := stream.Relay(wc.Conn, serial, po.user, o)
+			ps.userEnd()
 			metrics.BytesSent.Add(res.Sent)
 			metrics.BytesReceived.Add(res.Received)
 			if res.Aborted {

@@ -1,7 +1,8 @@
 # quick-tunnel client, next to the private services.
 log_level: info
-# metrics: 127.0.0.1:9101
-remote_pprof: false       # let the server read this client's pprof
+# The client serves no metrics of its own: it reports to the server's.
+remote_pprof: true        # default; let the server read this client's pprof
+report_stats: true        # default; send CPU, memory, zstd and pool figures to the server
 
 noise:
   private_key: CLIENT_PRIVATE_KEY

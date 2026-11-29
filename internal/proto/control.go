@@ -31,6 +31,23 @@ type Hello struct {
 // server when it accepts the connection.
 type Welcome struct {
 	Session string `json:"sid,omitempty"`
+	// Features lists what the server understands beyond version 1, on a
+	// control connection only. Older servers send none.
+	Features []string `json:"features,omitempty"`
+}
+
+// FeatureStats means the server accepts STATS frames on the control
+// connection.
+const FeatureStats = "stats"
+
+// HasFeature reports whether w lists f.
+func (w Welcome) HasFeature(f string) bool {
+	for _, x := range w.Features {
+		if x == f {
+			return true
+		}
+	}
+	return false
 }
 
 // Register is the body of a REGISTER frame.
@@ -72,3 +89,62 @@ const ReservedPrefix = "$"
 // PprofProxy is the internal proxy through which the server reads a
 // client's pprof handlers, when the client enables remote_pprof.
 const PprofProxy = "$pprof"
+
+// ClientStats is the body of a STATS frame: a snapshot of the client's
+// process and pools, which the server exports as metrics. Counters are
+// cumulative since the client process started.
+type ClientStats struct {
+	// Time is the client's Unix time in milliseconds.
+	Time int64 `json:"ts"`
+	// StartTime is when the client process started, Unix seconds.
+	StartTime int64  `json:"start"`
+	Version   string `json:"version,omitempty"`
+
+	Process ProcessStats `json:"proc"`
+	Zstd    ZstdStats    `json:"zstd"`
+	Paths   []PathStats  `json:"paths,omitempty"`
+	Proxies []ProxyStats `json:"proxies,omitempty"`
+}
+
+// ProcessStats describes a Go process. RSS is zero where it is unknown.
+type ProcessStats struct {
+	CPUSeconds       float64 `json:"cpu_s"`
+	RSSBytes         uint64  `json:"rss"`
+	GoTotalBytes     uint64  `json:"go_total"`
+	HeapObjectsBytes uint64  `json:"heap_objects"`
+	HeapGoalBytes    uint64  `json:"heap_goal"`
+	StackBytes       uint64  `json:"stack"`
+	Goroutines       uint64  `json:"goroutines"`
+	Threads          uint64  `json:"threads,omitempty"`
+	AllocBytes       uint64  `json:"alloc_bytes"`
+	AllocObjects     uint64  `json:"alloc_objects"`
+	GCCycles         uint64  `json:"gc_cycles"`
+	GCCPUSeconds     float64 `json:"gc_cpu_s"`
+}
+
+// ZstdStats describes the encoders and decoders of a process.
+type ZstdStats struct {
+	EncodersActive  int64 `json:"enc_active"`
+	EncodersIdle    int64 `json:"enc_idle"`
+	EncodersCreated int64 `json:"enc_created"`
+	DecodersActive  int64 `json:"dec_active"`
+	DecodersIdle    int64 `json:"dec_idle"`
+	DecodersCreated int64 `json:"dec_created"`
+}
+
+// PathStats describes one client path's pool.
+type PathStats struct {
+	Name         string `json:"name"`
+	Total        int    `json:"total"`
+	Idle         int    `json:"idle"`
+	Dialing      int    `json:"dialing"`
+	DialFailures int64  `json:"dial_failures"`
+}
+
+// ProxyStats is what the client spent on one proxy's streams.
+type ProxyStats struct {
+	Name              string  `json:"name"`
+	EncodeSeconds     float64 `json:"enc_s,omitempty"`
+	DecodeSeconds     float64 `json:"dec_s,omitempty"`
+	LocalDialFailures int64   `json:"dial_failures,omitempty"`
+}

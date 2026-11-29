@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"gopkg.in/yaml.v3"
 
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/client"
@@ -45,16 +46,14 @@ func (s StreamOptions) build() stream.Options {
 	return stream.Options{DrainTimeout: s.DrainTimeout, DrainBytes: s.DrainBytes}
 }
 
-// Observability configures logs and the metrics endpoint.
-type Observability struct {
+// Logging configures the logs.
+type Logging struct {
 	LogLevel string `yaml:"log_level"`
 	LogJSON  bool   `yaml:"log_json"`
-	Metrics  string `yaml:"metrics"`
-	Pprof    bool   `yaml:"pprof"`
 }
 
 // Logger builds the configured logger.
-func (o Observability) Logger() (*slog.Logger, error) {
+func (o Logging) Logger() (*slog.Logger, error) {
 	var level slog.Level
 	if o.LogLevel != "" {
 		if err := level.UnmarshalText([]byte(o.LogLevel)); err != nil {
@@ -68,29 +67,35 @@ func (o Observability) Logger() (*slog.Logger, error) {
 	return slog.New(slog.NewTextHandler(os.Stderr, opts)), nil
 }
 
-// StartMetrics serves metrics when an address is configured, with the
-// routes of extra, when not nil, mounted next to them.
-func (o Observability) StartMetrics(log *slog.Logger, extra http.Handler) error {
-	if o.Metrics == "" {
+// PprofEnabled reports whether the metrics address also serves pprof: on
+// unless pprof is set to false.
+func (c *Server) PprofEnabled() bool { return c.Pprof == nil || *c.Pprof }
+
+// StartMetrics serves reg at /metrics when an address is configured, with
+// /debug/pprof/ when PprofEnabled and the routes of admin, when not nil,
+// under /clients.
+func (c *Server) StartMetrics(log *slog.Logger, reg *prometheus.Registry, admin http.Handler) error {
+	if c.Metrics == "" {
 		return nil
 	}
-	ln, err := net.Listen("tcp", o.Metrics)
+	ln, err := net.Listen("tcp", c.Metrics)
 	if err != nil {
 		return fmt.Errorf("metrics: %w", err)
 	}
+	pprof := c.PprofEnabled()
 	go func() {
 		mux := http.NewServeMux()
-		mux.Handle("/", metrics.Handler(o.Pprof))
-		if extra != nil {
-			mux.Handle("/clients", extra)
-			mux.Handle("/clients/", extra)
+		mux.Handle("/", metrics.Handler(reg, pprof))
+		if admin != nil {
+			mux.Handle("/clients", admin)
+			mux.Handle("/clients/", admin)
 		}
 		srv := &httpServer{handler: mux}
 		if err := srv.serve(ln); err != nil {
 			log.Error("metrics server stopped", "err", err)
 		}
 	}()
-	log.Info("metrics listening", "addr", ln.Addr().String(), "pprof", o.Pprof)
+	log.Info("metrics listening", "addr", ln.Addr().String(), "pprof", pprof)
 	return nil
 }
 
@@ -119,24 +124,32 @@ func keypair(private string) (secure.Keypair, error) {
 
 // Server is the server configuration file.
 type Server struct {
-	Observability `yaml:",inline"`
-	Noise         Noise          `yaml:"noise"`
-	Listen        []ListenSpec   `yaml:"listen"`
-	Clients       []ClientSpec   `yaml:"clients"`
-	ProxyBind     string         `yaml:"proxy_bind"`
-	Pool          ServerPoolSpec `yaml:"pool"`
-	Stream        StreamOptions  `yaml:"stream"`
-	MaxClockSkew  *time.Duration `yaml:"max_clock_skew"`
+	Logging `yaml:",inline"`
+	// Metrics is the address of /metrics, /clients and, with Pprof,
+	// /debug/pprof/ and /clients/<name>/debug/pprof/.
+	Metrics string `yaml:"metrics"`
+	// Pprof defaults to on; profiles cost nothing until requested.
+	Pprof        *bool          `yaml:"pprof"`
+	Noise        Noise          `yaml:"noise"`
+	Listen       []ListenSpec   `yaml:"listen"`
+	Clients      []ClientSpec   `yaml:"clients"`
+	ProxyBind    string         `yaml:"proxy_bind"`
+	Pool         ServerPoolSpec `yaml:"pool"`
+	Stream       StreamOptions  `yaml:"stream"`
+	MaxClockSkew *time.Duration `yaml:"max_clock_skew"`
 }
 
 // ListenSpec is one transport listener.
 type ListenSpec struct {
-	Transport string            `yaml:"transport"`
-	Addr      string            `yaml:"addr"`
-	Path      string            `yaml:"path"`
-	Host      string            `yaml:"host"`
-	Fallback  string            `yaml:"fallback"`
-	TLS       *ServerTLS        `yaml:"tls"`
+	// Name labels the work connections of this listener in metrics; the
+	// default is "<transport>[+tls]/<addr>".
+	Name      string     `yaml:"name"`
+	Transport string     `yaml:"transport"`
+	Addr      string     `yaml:"addr"`
+	Path      string     `yaml:"path"`
+	Host      string     `yaml:"host"`
+	Fallback  string     `yaml:"fallback"`
+	TLS       *ServerTLS `yaml:"tls"`
 }
 
 // ServerTLS names the certificate files.
@@ -230,7 +243,15 @@ func (c *Server) Build(ctx context.Context, log *slog.Logger) (server.Config, er
 			}
 			return cfg, fmt.Errorf("listen[%d] %s: %w", i, l.Addr, err)
 		}
-		cfg.Listeners = append(cfg.Listeners, server.Listener{Listener: ln, Transport: name})
+		lname := l.Name
+		if lname == "" {
+			lname = name
+			if l.TLS != nil {
+				lname += "+tls"
+			}
+			lname += "/" + l.Addr
+		}
+		cfg.Listeners = append(cfg.Listeners, server.Listener{Listener: ln, Transport: name, Name: lname})
 		log.Info("listening", "transport", name, "addr", ln.Addr().String(), "tls", l.TLS != nil)
 	}
 	return cfg, nil
@@ -265,15 +286,25 @@ func buildListener(ctx context.Context, l ListenSpec) (net.Listener, string, err
 
 // Client is the client configuration file.
 type Client struct {
-	Observability `yaml:",inline"`
-	Noise         Noise          `yaml:"noise"`
-	Paths         []PathSpec     `yaml:"paths"`
-	Pool          ClientPoolSpec `yaml:"pool"`
-	Proxies       []ProxySpec    `yaml:"proxies"`
-	Stream        StreamOptions  `yaml:"stream"`
-	// RemotePprof lets the server read this client's pprof handlers.
-	RemotePprof bool `yaml:"remote_pprof"`
+	Logging `yaml:",inline"`
+	// Metrics and Pprof are no longer served by the client, which reports
+	// to the server instead; they are accepted so old files still load.
+	Metrics string         `yaml:"metrics"`
+	Pprof   *bool          `yaml:"pprof"`
+	Noise   Noise          `yaml:"noise"`
+	Paths   []PathSpec     `yaml:"paths"`
+	Pool    ClientPoolSpec `yaml:"pool"`
+	Proxies []ProxySpec    `yaml:"proxies"`
+	Stream  StreamOptions  `yaml:"stream"`
+	// RemotePprof lets the server read this client's pprof handlers; on
+	// unless set to false.
+	RemotePprof *bool `yaml:"remote_pprof"`
+	// ReportStats sends the server this client's resource use and pool
+	// state for its metrics; on unless set to false.
+	ReportStats *bool `yaml:"report_stats"`
 }
+
+func orTrue(b *bool) bool { return b == nil || *b }
 
 // PathSpec is one way to reach the server.
 type PathSpec struct {
@@ -356,6 +387,10 @@ func LoadClient(path string) (*Client, error) {
 // Build returns the client configuration.
 func (c *Client) Build(log *slog.Logger) (client.Config, error) {
 	var cfg client.Config
+	if c.Metrics != "" || c.Pprof != nil {
+		log.Warn("metrics and pprof are ignored on the client: it reports to the server's metrics, " +
+			"and the server reads its profiles through the tunnel (remote_pprof)")
+	}
 	kp, err := keypair(c.Noise.PrivateKey)
 	if err != nil {
 		return cfg, err
@@ -370,7 +405,8 @@ func (c *Client) Build(log *slog.Logger) (client.Config, error) {
 		ServerPublic: pub,
 		Stream:       c.Stream.build(),
 		Logger:       log,
-		RemotePprof:  c.RemotePprof,
+		RemotePprof:  orTrue(c.RemotePprof),
+		ReportStats:  orTrue(c.ReportStats),
 		Pool: client.PoolOptions{
 			MinIdle:        c.Pool.MinIdle,
 			CreateRate:     c.Pool.CreateRate,

@@ -26,8 +26,10 @@ service through the tunnel.
   example directly and through a CDN, with a pool per path. The server
   places each user connection on the idle tunnel connection with the
   lowest measured round-trip time.
-- **Remote pprof**: a client that enables it can be profiled from the
-  server's admin endpoint.
+- **Metrics on the server only**: the server's Prometheus endpoint covers
+  the server and every connected client. Clients report over the control
+  connection and listen on no port. The server can also profile clients
+  through the tunnel.
 
 There is no UDP support.
 
@@ -91,15 +93,55 @@ client ── one control connection: REGISTER, NEED_CONNS, PING
 
 ## Operations
 
-`metrics:` serves Prometheus metrics at `/metrics`. On the server it also
-serves `/clients`, a JSON view of each client's pool. With `pprof: true`,
-`/debug/pprof/` profiles the process itself. On the server, the same
-setting also serves `/clients/<name>/debug/pprof/`, which reaches that
-client's profiles through the tunnel. This works only for clients with
-`remote_pprof: true`. Each request uses one pooled work connection.
+The server's `metrics:` address serves Prometheus metrics at `/metrics` and
+`/clients`, a JSON view of each client's pool. Clients serve no metrics.
+Each client sends the server a STATS frame on its control connection every
+`ping_interval` (`report_stats`, on by default). The server exports these
+reports with a `client` label and drops them when the session ends. Servers
+that predate STATS do not announce it, and clients then do not send it.
+
+| series | what |
+|---|---|
+| `process_*`, `go_*` | the server process: CPU, RSS, heap, goroutines, GC |
+| `qt_client_process_cpu_seconds_total`, `qt_client_process_resident_memory_bytes`, `qt_client_process_threads` | each client process |
+| `qt_client_go_{memory_total,heap_objects,heap_goal,stack}_bytes`, `qt_client_go_goroutines` | each client's Go runtime |
+| `qt_client_go_alloc_{bytes,objects}_total`, `qt_client_go_gc_{cycles,cpu_seconds}_total` | allocation and GC rates, counted exactly and with no memory profiling |
+| `qt_client_stats_age_seconds`, `qt_client_info{version}`, `qt_server_client_connected` | report freshness, client version, which configured clients are connected |
+| `qt_server_work_conns{client,path,ingress,host,state}` | work connections at the server, idle or busy |
+| `qt_server_work_conns_accepted_total{client,path,ingress,host}` | work connection churn |
+| `qt_client_work_conns{client,path,state}`, `qt_client_dial_failures_total` | each client path's pool as the client sees it, dialing included |
+| `qt_server_users_waiting{client}` | user connections waiting for a work connection |
+| `qt_server_user_conns{client,proxy,port}`, `qt_server_user_conns_total{...,result}` | user connections per proxy: active, and opened, refused or unplaced |
+| `qt_server_proxy_bytes_total{client,proxy,port,dir}` | user bytes per proxy, before compression |
+| `qt_zstd_raw_bytes_total`, `qt_zstd_wire_bytes_total` `{client,proxy,level,dir}` | per-proxy zstd, both directions; the ratio is raw over wire |
+| `qt_zstd_codec_seconds_total{...,op}`, `qt_client_zstd_codec_seconds_total{client,proxy,op}` | CPU time spent compressing on each side |
+| `qt_zstd_encoders{level,state}`, `qt_zstd_decoders{state}`, `qt_client_zstd_*` | codecs active and pooled, about 1.3 MiB each, and how many were built |
+
+`ingress` is the listener's `name`, `tcp/0.0.0.0:7000` by default. `host` is
+the Host header of an httpupgrade request, for example the CDN's name, and
+is empty for tcp. `dir` is `to_client` or `from_client`. Byte counters
+advance as a stream runs, not only when it ends.
+
+```promql
+# zstd ratio per proxy and direction
+sum by (client, proxy, dir) (rate(qt_zstd_raw_bytes_total[5m]))
+  / sum by (client, proxy, dir) (rate(qt_zstd_wire_bytes_total[5m]))
+# client CPU, in cores
+rate(qt_client_process_cpu_seconds_total[5m])
+```
+
+`pprof:` is on by default and serves `/debug/pprof/` for the server process.
+It also serves `/clients/<name>/debug/pprof/`, which reaches that client's
+profiles through the tunnel. Clients allow this unless `remote_pprof: false`.
+Nothing is profiled until a profile is requested. The memory profile keeps
+Go's default sampling rate, and block and mutex profiles stay off. Each
+request uses one pooled work connection.
 
 ```sh
-go tool pprof http://127.0.0.1:9100/clients/office/debug/pprof/heap
+go tool pprof http://127.0.0.1:9100/debug/pprof/heap                         # server heap
+go tool pprof -sample_index=alloc_space http://127.0.0.1:9100/clients/office/debug/pprof/allocs
+go tool pprof http://127.0.0.1:9100/clients/office/debug/pprof/profile?seconds=30   # client CPU
+curl http://127.0.0.1:9100/clients/office/debug/pprof/goroutine?debug=1
 ```
 
 Keep the metrics address on loopback or a private network.

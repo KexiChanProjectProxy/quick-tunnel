@@ -84,6 +84,11 @@ type Config struct {
 	// RemotePprof lets the server read this process's pprof handlers
 	// through the tunnel.
 	RemotePprof bool
+	// ReportStats sends the server a STATS frame every PingInterval, which
+	// the server exports as metrics labelled with this client's name.
+	ReportStats bool
+	// Version is reported in STATS.
+	Version string
 }
 
 const (
@@ -105,6 +110,10 @@ type Client struct {
 	log     *slog.Logger
 	proxies map[string]*Proxy
 	current atomic.Pointer[session]
+
+	// Counters that outlive sessions, reported in STATS.
+	proxyStats map[string]*proxyCounters
+	dialFails  map[string]*atomic.Int64 // by path name
 
 	pprofOnce sync.Once
 	pprofLn   *pipe.Listener
@@ -152,7 +161,15 @@ func New(cfg Config) (*Client, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	c := &Client{cfg: cfg, log: cfg.Logger, proxies: make(map[string]*Proxy)}
+	c := &Client{
+		cfg: cfg, log: cfg.Logger, proxies: make(map[string]*Proxy),
+		proxyStats: make(map[string]*proxyCounters), dialFails: make(map[string]*atomic.Int64),
+	}
+	for _, p := range cfg.Paths {
+		if c.dialFails[p.Name] == nil {
+			c.dialFails[p.Name] = new(atomic.Int64)
+		}
+	}
 	for i := range cfg.Proxies {
 		px := &cfg.Proxies[i]
 		if px.DialTimeout <= 0 {
@@ -162,6 +179,7 @@ func New(cfg Config) (*Client, error) {
 			return nil, fmt.Errorf("client: proxy %q defined twice", px.Name)
 		}
 		c.proxies[px.Name] = px
+		c.proxyStats[px.Name] = new(proxyCounters)
 	}
 	return c, nil
 }
@@ -277,6 +295,7 @@ func (c *Client) runSession(ctx context.Context) error {
 	}
 
 	ss := newSession(ctx, c, welcome.Session, ctrl)
+	ss.reportStats = c.cfg.ReportStats && welcome.HasFeature(proto.FeatureStats)
 	c.current.Store(ss)
 	defer c.current.CompareAndSwap(ss, nil)
 	defer ss.close()
@@ -291,7 +310,7 @@ type Stats map[string]PathStat
 // PathStat counts one path's work connections.
 type PathStat struct {
 	Total, Idle, Dialing int
-	Failures            int
+	Failures             int
 }
 
 // Stats reports the current session's pools, nil when disconnected.
@@ -307,21 +326,6 @@ func (c *Client) Stats() Stats {
 	return out
 }
 
-// RegisterMetrics exports the pool gauges of c.
-func (c *Client) RegisterMetrics() {
-	metrics.RegisterGauge("qt_client_work_conns", "Work connections per path and state.", func() []metrics.Sample {
-		var out []metrics.Sample
-		for name, st := range c.Stats() {
-			out = append(out,
-				metrics.Sample{Labels: map[string]string{"path": name, "state": "idle"}, Value: float64(st.Idle)},
-				metrics.Sample{Labels: map[string]string{"path": name, "state": "busy"}, Value: float64(st.Total - st.Idle)},
-				metrics.Sample{Labels: map[string]string{"path": name, "state": "dialing"}, Value: float64(st.Dialing)},
-			)
-		}
-		return out
-	})
-}
-
 // session is one control connection's lifetime.
 type session struct {
 	c      *Client
@@ -332,6 +336,8 @@ type session struct {
 	pools  []*pool
 	total  atomic.Int64 // work connections across pools, dialing included
 	wg     sync.WaitGroup
+	// reportStats is set when the server accepts STATS and we send them.
+	reportStats bool
 }
 
 func newSession(parent context.Context, c *Client, id string, ctrl *secure.Conn) *session {
@@ -367,6 +373,10 @@ func (ss *session) controlLoop() error {
 	go func() {
 		t := time.NewTicker(interval)
 		defer t.Stop()
+		if ss.reportStats && ss.sendStats() != nil {
+			_ = ss.ctrl.Close()
+			return
+		}
 		for {
 			select {
 			case <-ss.ctx.Done():
@@ -374,6 +384,10 @@ func (ss *session) controlLoop() error {
 			case <-t.C:
 				var b [8]byte
 				if err := ss.ctrl.WriteFrame(proto.TypePing, 0, b[:]); err != nil {
+					_ = ss.ctrl.Close()
+					return
+				}
+				if ss.reportStats && ss.sendStats() != nil {
 					_ = ss.ctrl.Close()
 					return
 				}
