@@ -1,0 +1,6 @@
+.worktrees/
+/bin/
+/dist/
+*.test
+*.out
+.env
