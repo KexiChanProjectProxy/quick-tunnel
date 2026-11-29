@@ -280,11 +280,11 @@ func (l *Listener) handshake(c net.Conn) {
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
-	var conn net.Conn = c
+	conn := &prefixConn{Conn: c, host: normalizeHost(req.Host)}
 	if n := br.Buffered(); n > 0 {
 		// The tunnel's first bytes came with the request.
 		pre, _ := br.Peek(n)
-		conn = &prefixConn{Conn: c, pre: append([]byte(nil), pre...)}
+		conn.pre = append([]byte(nil), pre...)
 	}
 	select {
 	case l.conns <- conn:
@@ -359,10 +359,24 @@ func (l *Listener) fallback(c net.Conn, br *bufio.Reader, req *http.Request) {
 	_ = backend.Close()
 }
 
-// prefixConn replays bytes that were read ahead before reading from Conn.
+// prefixConn replays bytes that were read ahead before reading from Conn,
+// and remembers the Host of the upgrade request.
 type prefixConn struct {
 	net.Conn
-	pre []byte
+	pre  []byte
+	host string
+}
+
+// UpgradeHost is the Host header of the upgrade request, lower-cased and
+// without a port: the name the client, or the CDN in front of the server,
+// reached us by.
+func (c *prefixConn) UpgradeHost() string { return c.host }
+
+func normalizeHost(h string) string {
+	if x, _, err := net.SplitHostPort(h); err == nil {
+		h = x
+	}
+	return strings.ToLower(h)
 }
 
 func (c *prefixConn) Read(p []byte) (int, error) {

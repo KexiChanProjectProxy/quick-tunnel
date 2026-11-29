@@ -225,6 +225,8 @@ func newTunnel(t *testing.T, s setup) *tunnel {
 		Pool:         s.pool,
 		Logger:       logger(),
 		RemotePprof:  s.pprof,
+		ReportStats:  true,
+		Version:      "test",
 	})
 	if err != nil {
 		t.Fatal(err)

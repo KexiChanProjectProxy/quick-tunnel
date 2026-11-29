@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/flynn/noise"
@@ -48,6 +49,16 @@ func (c *ClientAuth) portAllowed(p int) bool {
 type Listener struct {
 	net.Listener
 	Transport string
+	// Name labels the work connections that arrive here in metrics; empty
+	// means "<transport>/<address>".
+	Name string
+}
+
+func (l Listener) name() string {
+	if l.Name != "" {
+		return l.Name
+	}
+	return l.Transport + "/" + l.Addr().String()
 }
 
 // Config configures a Server.
@@ -97,6 +108,12 @@ type Server struct {
 	sessions map[string]*session // by public key: the active session
 	pending  map[string]*session // by session id: awaiting REGISTER
 	ports    map[int]*session    // proxy ports in use
+
+	// Counters that outlive sessions, so they do not reset when a client
+	// reconnects.
+	statMu      sync.Mutex
+	proxyStats  map[proxyKey]*proxyStats
+	workAccepts map[workKey]*atomic.Int64
 }
 
 // New checks cfg and returns a server.
@@ -126,6 +143,9 @@ func New(cfg Config) (*Server, error) {
 		sessions: make(map[string]*session),
 		pending:  make(map[string]*session),
 		ports:    make(map[int]*session),
+
+		proxyStats:  make(map[proxyKey]*proxyStats),
+		workAccepts: make(map[workKey]*atomic.Int64),
 	}
 	for i := range cfg.Clients {
 		c := &cfg.Clients[i]
@@ -185,7 +205,7 @@ func (s *Server) acceptLoop(ctx context.Context, l Listener) {
 			continue
 		}
 		delay = 0
-		go s.handleRaw(ctx, raw, l.Transport)
+		go s.handleRaw(ctx, raw, l)
 	}
 }
 
@@ -197,7 +217,8 @@ type accepted struct {
 	newID  string   // the id assigned to a control connection
 }
 
-func (s *Server) handleRaw(ctx context.Context, raw net.Conn, transport string) {
+func (s *Server) handleRaw(ctx context.Context, raw net.Conn, l Listener) {
+	transport := l.Transport
 	var acc accepted
 	sc, err := secure.Server(ctx, raw, secure.ServerConfig{
 		Suite: s.cfg.Suite, Static: s.cfg.Static, Transport: transport,
@@ -215,7 +236,11 @@ func (s *Server) handleRaw(ctx context.Context, raw net.Conn, transport string) 
 	case proto.RoleControl:
 		s.runControl(sc, acc)
 	case proto.RoleWork:
-		acc.sess.addWorkConn(sc, acc.hello.Path)
+		in := ingress{listener: l.name()}
+		if h, ok := raw.(interface{ UpgradeHost() string }); ok {
+			in.host = h.UpgradeHost()
+		}
+		acc.sess.addWorkConn(sc, acc.hello.Path, in)
 	}
 }
 
@@ -243,7 +268,7 @@ func (s *Server) authorize(peer, helloBytes []byte, acc *accepted) ([]byte, erro
 		var id [16]byte
 		_, _ = rand.Read(id[:])
 		acc.newID = hex.EncodeToString(id[:])
-		return json.Marshal(proto.Welcome{Session: acc.newID})
+		return json.Marshal(proto.Welcome{Session: acc.newID, Features: []string{proto.FeatureStats}})
 	case proto.RoleWork:
 		s.mu.Lock()
 		ss := s.sessions[string(peer)]
@@ -353,19 +378,4 @@ func (s *Server) PoolStats() map[string]PoolStat {
 		out[ss.client.Name] = ss.stats()
 	}
 	return out
-}
-
-// RegisterMetrics exports the pool gauges of s.
-func (s *Server) RegisterMetrics() {
-	metrics.RegisterGauge("qt_server_work_conns", "Work connections per client and state.", func() []metrics.Sample {
-		var out []metrics.Sample
-		for name, st := range s.PoolStats() {
-			out = append(out,
-				metrics.Sample{Labels: map[string]string{"client": name, "state": "idle"}, Value: float64(st.Idle)},
-				metrics.Sample{Labels: map[string]string{"client": name, "state": "busy"}, Value: float64(st.Total - st.Idle)},
-				metrics.Sample{Labels: map[string]string{"client": name, "state": "waiting_users"}, Value: float64(st.Waiting)},
-			)
-		}
-		return out
-	})
 }

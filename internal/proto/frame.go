@@ -33,6 +33,9 @@ const (
 	TypeRegister    byte = 0x20 // client → server: Register
 	TypeRegisterAck byte = 0x21 // server → client: RegisterAck
 	TypeNeedConns   byte = 0x22 // server → client: NeedConns
+	// TypeStats carries the client's ClientStats. A client sends it only
+	// to a server whose Welcome lists FeatureStats.
+	TypeStats byte = 0x23 // client → server: ClientStats
 )
 
 // HeaderLen is the length of the frame header inside the plaintext.
@@ -101,6 +104,8 @@ func TypeName(typ byte) string {
 		return "REGISTER_ACK"
 	case TypeNeedConns:
 		return "NEED_CONNS"
+	case TypeStats:
+		return "STATS"
 	default:
 		return fmt.Sprintf("0x%02x", typ)
 	}

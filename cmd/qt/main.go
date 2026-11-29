@@ -16,6 +16,7 @@ import (
 
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/client"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/config"
+	"github.com/KexiChanProjectProxy/quick-tunnel/internal/metrics"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/secure"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/server"
 )
@@ -96,8 +97,8 @@ func runServer(args []string) error {
 	if err != nil {
 		return err
 	}
-	srv.RegisterMetrics()
-	if err := c.StartMetrics(log, srv.AdminHandler(c.Pprof)); err != nil {
+	reg := metrics.NewRegistry(srv.Collector())
+	if err := c.StartMetrics(log, reg, srv.AdminHandler(c.PprofEnabled())); err != nil {
 		return err
 	}
 	return srv.Serve(ctx)
@@ -121,12 +122,9 @@ func runClient(args []string) error {
 	if err != nil {
 		return err
 	}
+	cfg.Version = version
 	cl, err := client.New(cfg)
 	if err != nil {
-		return err
-	}
-	cl.RegisterMetrics()
-	if err := c.StartMetrics(log, nil); err != nil {
 		return err
 	}
 	ctx, cancel := signalContext()

@@ -1,7 +1,7 @@
 # quick-tunnel server. Generate keys with `qt genkey`.
 log_level: info
-metrics: 127.0.0.1:9100   # Prometheus /metrics and the /clients admin API
-pprof: false              # also serve /debug/pprof and /clients/<name>/debug/pprof
+metrics: 127.0.0.1:9100   # Prometheus /metrics, for the server and every client, and the /clients admin API
+pprof: true               # default; also serve /debug/pprof and /clients/<name>/debug/pprof
 
 noise:
   private_key: SERVER_PRIVATE_KEY
@@ -10,6 +10,7 @@ noise:
 listen:
   - transport: tcp
     addr: 0.0.0.0:7000
+    # name: direct           # the ingress label in metrics; default tcp/0.0.0.0:7000
   - transport: httpupgrade
     addr: 0.0.0.0:8443
     path: /tunnel
