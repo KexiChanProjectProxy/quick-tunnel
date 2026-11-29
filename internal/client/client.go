@@ -11,6 +11,8 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net"
+	"net/http"
+	"net/http/pprof"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/compress"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/metrics"
+	"github.com/KexiChanProjectProxy/quick-tunnel/internal/pipe"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/proto"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/secure"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/stream"
@@ -78,6 +81,9 @@ type Config struct {
 	Pool         PoolOptions
 	Stream       stream.Options
 	Logger       *slog.Logger
+	// RemotePprof lets the server read this process's pprof handlers
+	// through the tunnel.
+	RemotePprof bool
 }
 
 const (
@@ -99,6 +105,24 @@ type Client struct {
 	log     *slog.Logger
 	proxies map[string]*Proxy
 	current atomic.Pointer[session]
+
+	pprofOnce sync.Once
+	pprofLn   *pipe.Listener
+}
+
+// dialPprof connects to the in-process pprof server, started on first use.
+func (c *Client) dialPprof() (net.Conn, error) {
+	c.pprofOnce.Do(func() {
+		c.pprofLn = pipe.NewListener()
+		mux := http.NewServeMux()
+		mux.HandleFunc("/debug/pprof/", pprof.Index)
+		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
+		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
+		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
+		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
+		go func() { _ = (&http.Server{Handler: mux}).Serve(c.pprofLn) }()
+	})
+	return c.pprofLn.Dial()
 }
 
 // New checks cfg and returns a client.

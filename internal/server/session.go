@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -127,6 +128,9 @@ func (ss *session) register(reg proto.Register) proto.RegisterAck {
 func (ss *session) addProxy(spec proto.ProxySpec) error {
 	if spec.Name == "" {
 		return errors.New("proxy has no name")
+	}
+	if strings.HasPrefix(spec.Name, proto.ReservedPrefix) {
+		return fmt.Errorf("proxy names starting with %q are reserved", proto.ReservedPrefix)
 	}
 	if !ss.client.portAllowed(spec.RemotePort) {
 		return fmt.Errorf("port %d is not allowed for this client", spec.RemotePort)
@@ -368,27 +372,36 @@ func (ss *session) addWorkConn(sc *secure.Conn, path string) {
 }
 
 func (ss *session) handleUser(user net.Conn, p *proxy) {
+	if err := ss.openStream(user, p); err != nil {
+		ss.log.Warn("refusing user connection", "proxy", p.spec.Name, "user", user.RemoteAddr().String(), "err", err)
+		_ = user.Close()
+	}
+}
+
+// errRefused reports that the client could not reach the proxy's target.
+var errRefused = errors.New("the client could not reach the target")
+
+// openStream places user on a work connection, retrying on other
+// connections until OpenTimeout. On success the stream runs on the work
+// connection's goroutine, which owns user from then on.
+func (ss *session) openStream(user net.Conn, p *proxy) error {
 	start := time.Now()
 	deadline := start.Add(ss.srv.cfg.OpenTimeout)
 	for {
 		wc, err := ss.claim(deadline)
 		if err != nil {
 			metrics.PoolTimeouts.Inc()
-			ss.log.Warn("refusing user connection", "proxy", p.spec.Name, "user", user.RemoteAddr().String(), "err", err)
-			_ = user.Close()
-			return
+			return err
 		}
 		switch wc.open(user, p, start) {
 		case openOK:
-			return
+			return nil
 		case openRefused:
-			_ = user.Close()
-			return
+			return errRefused
 		case openRetry:
 			if time.Now().After(deadline) {
 				metrics.PoolTimeouts.Inc()
-				_ = user.Close()
-				return
+				return errors.New("no work connection answered in time")
 			}
 		}
 	}

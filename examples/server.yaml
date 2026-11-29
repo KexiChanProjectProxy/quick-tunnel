@@ -1,0 +1,39 @@
+# quick-tunnel server. Generate keys with `qt genkey`.
+log_level: info
+metrics: 127.0.0.1:9100   # Prometheus /metrics and the /clients admin API
+pprof: false              # also serve /debug/pprof and /clients/<name>/debug/pprof
+
+noise:
+  private_key: SERVER_PRIVATE_KEY
+  cipher: aesgcm          # or chachapoly on CPUs without AES instructions
+
+listen:
+  - transport: tcp
+    addr: 0.0.0.0:7000
+  - transport: httpupgrade
+    addr: 0.0.0.0:8443
+    path: /tunnel
+    # host: tunnel.example.com   # require this Host header
+    # fallback: 127.0.0.1:80     # proxy other requests to a real site; default 404
+    tls:
+      cert: /etc/quick-tunnel/cert.pem
+      key: /etc/quick-tunnel/key.pem
+
+clients:
+  - name: office
+    public_key: CLIENT_PUBLIC_KEY
+    allowed_ports: [2222, "10000-10100"]
+    max_conns: 256
+
+proxy_bind: 0.0.0.0
+
+pool:
+  open_timeout: 10s       # how long a user connection waits for a work connection
+  open_ack_timeout: 5s    # how long one OPEN may go unanswered
+  probe_interval: 15s     # ping idle work connections; drop silent ones after 3
+
+stream:
+  drain_timeout: 2s       # after an abort, wait this long for the peer's end
+  drain_bytes: 8388608    # ... and discard at most this much
+
+# max_clock_skew: 2m      # bound on client clock error; 0 disables

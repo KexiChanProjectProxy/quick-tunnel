@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -67,8 +68,9 @@ func (o Observability) Logger() (*slog.Logger, error) {
 	return slog.New(slog.NewTextHandler(os.Stderr, opts)), nil
 }
 
-// StartMetrics serves metrics when an address is configured.
-func (o Observability) StartMetrics(log *slog.Logger) error {
+// StartMetrics serves metrics when an address is configured, with the
+// routes of extra, when not nil, mounted next to them.
+func (o Observability) StartMetrics(log *slog.Logger, extra http.Handler) error {
 	if o.Metrics == "" {
 		return nil
 	}
@@ -77,7 +79,13 @@ func (o Observability) StartMetrics(log *slog.Logger) error {
 		return fmt.Errorf("metrics: %w", err)
 	}
 	go func() {
-		srv := &httpServer{handler: metrics.Handler(o.Pprof)}
+		mux := http.NewServeMux()
+		mux.Handle("/", metrics.Handler(o.Pprof))
+		if extra != nil {
+			mux.Handle("/clients", extra)
+			mux.Handle("/clients/", extra)
+		}
+		srv := &httpServer{handler: mux}
 		if err := srv.serve(ln); err != nil {
 			log.Error("metrics server stopped", "err", err)
 		}
@@ -263,6 +271,8 @@ type Client struct {
 	Pool          ClientPoolSpec `yaml:"pool"`
 	Proxies       []ProxySpec    `yaml:"proxies"`
 	Stream        StreamOptions  `yaml:"stream"`
+	// RemotePprof lets the server read this client's pprof handlers.
+	RemotePprof bool `yaml:"remote_pprof"`
 }
 
 // PathSpec is one way to reach the server.
@@ -360,6 +370,7 @@ func (c *Client) Build(log *slog.Logger) (client.Config, error) {
 		ServerPublic: pub,
 		Stream:       c.Stream.build(),
 		Logger:       log,
+		RemotePprof:  c.RemotePprof,
 		Pool: client.PoolOptions{
 			MinIdle:        c.Pool.MinIdle,
 			CreateRate:     c.Pool.CreateRate,

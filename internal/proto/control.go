@@ -64,3 +64,11 @@ type RegisterResult struct {
 type NeedConns struct {
 	Waiting int `json:"waiting"`
 }
+
+// ReservedPrefix starts the names of internal proxies, which clients may not
+// register.
+const ReservedPrefix = "$"
+
+// PprofProxy is the internal proxy through which the server reads a
+// client's pprof handlers, when the client enables remote_pprof.
+const PprofProxy = "$pprof"

@@ -97,7 +97,7 @@ func runServer(args []string) error {
 		return err
 	}
 	srv.RegisterMetrics()
-	if err := c.StartMetrics(log); err != nil {
+	if err := c.StartMetrics(log, srv.AdminHandler(c.Pprof)); err != nil {
 		return err
 	}
 	return srv.Serve(ctx)
@@ -126,7 +126,7 @@ func runClient(args []string) error {
 		return err
 	}
 	cl.RegisterMetrics()
-	if err := c.StartMetrics(log); err != nil {
+	if err := c.StartMetrics(log, nil); err != nil {
 		return err
 	}
 	ctx, cancel := signalContext()

@@ -410,7 +410,15 @@ func (w *cwork) serve(serial uint32, ob proto.OpenBody, log *slog.Logger) bool {
 		Close() error
 	}
 	var relayLocal = func() stream.Result { return stream.Result{} }
-	if px == nil {
+	if ob.Proxy == proto.PprofProxy && p.ss.c.cfg.RemotePprof {
+		lc, err := p.ss.c.dialPprof()
+		if err != nil {
+			status = proto.AckDialFailed
+		} else {
+			local = lc
+			relayLocal = func() stream.Result { return stream.Relay(w.Conn, serial, lc, p.ss.c.cfg.Stream) }
+		}
+	} else if px == nil {
 		status = proto.AckNoProxy
 		log.Warn("OPEN for an unknown proxy", "proxy", ob.Proxy)
 	} else {

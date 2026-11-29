@@ -1,0 +1,46 @@
+# quick-tunnel client, next to the private services.
+log_level: info
+# metrics: 127.0.0.1:9101
+remote_pprof: false       # let the server read this client's pprof
+
+noise:
+  private_key: CLIENT_PRIVATE_KEY
+  server_public_key: SERVER_PUBLIC_KEY
+  cipher: aesgcm
+
+# Each path keeps its own pool; the server places streams on the
+# connection with the lowest measured round-trip time.
+paths:
+  - name: direct
+    transport: tcp
+    addr: tunnel.example.com:7000
+    ensure_idle: 8
+  - name: cdn
+    transport: httpupgrade
+    addr: cdn.example.com:443
+    path: /tunnel
+    host: cdn.example.com
+    tls:
+      server_name: cdn.example.com
+    ensure_idle: 2
+
+pool:
+  min_idle: 4                 # idle connections kept past idle_timeout
+  ensure_idle_create_rate: 4  # new connections per maintenance pass and path
+  idle_check_interval: 30s
+  idle_timeout: 5m
+  max_lifetime: 1h            # retire connections this old once idle
+  lifetime_jitter: 5m
+  ping_interval: 15s
+  max_conns: 128
+  disable_reuse: false
+
+proxies:
+  - name: ssh
+    local: 127.0.0.1:22
+    remote_port: 2222
+  - name: intranet-web
+    local: 10.0.0.5:80
+    remote_port: 10080
+    zstd: fastest             # true, false, fastest, default or better
+    dial_timeout: 3s
