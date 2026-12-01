@@ -20,13 +20,18 @@ listen:
       cert: /etc/quick-tunnel/cert.pem
       key: /etc/quick-tunnel/key.pem
 
+# The server decides where each service listens. A client registers a
+# proxy by name; the server listens on that service's address while the
+# client is connected and refuses names it does not list.
 clients:
   - name: office
     public_key: CLIENT_PUBLIC_KEY
-    allowed_ports: [2222, "10000-10100"]
     max_conns: 256
-
-proxy_bind: 0.0.0.0
+    services:
+      - name: ssh
+        listen: 0.0.0.0:2222
+      - name: intranet-web
+        listen: 127.0.0.1:10080
 
 pool:
   open_timeout: 10s       # how long a user connection waits for a work connection

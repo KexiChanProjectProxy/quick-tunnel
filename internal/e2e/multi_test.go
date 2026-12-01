@@ -19,7 +19,7 @@ import (
 )
 
 // One client process serves two servers that share a configuration: the
-// same server key, the same client and the same remote port, each on its
+// same server key, the same client and the same service port, each on its
 // own address. Losing one server leaves the other working.
 func TestMultipleServers(t *testing.T) {
 	serverKey, _ := secure.GenerateKeypair()
@@ -50,9 +50,9 @@ func TestMultipleServers(t *testing.T) {
 			Static:    serverKey,
 			Listeners: []server.Listener{{Listener: ln, Transport: transport.TCP}},
 			Clients: []server.ClientAuth{{
-				Name: "office", PublicKey: clientKey.Public, Ports: []server.PortRange{{Lo: 1024, Hi: 65535}},
+				Name: "office", PublicKey: clientKey.Public,
+				Services: []server.Service{{Name: "echo", Listen: fmt.Sprintf("%s:%d", bind, port)}},
 			}},
-			ProxyBind:     bind,
 			ProbeInterval: time.Second,
 			Logger:        logger(),
 		})
@@ -69,7 +69,7 @@ func TestMultipleServers(t *testing.T) {
 			Static:       clientKey,
 			ServerPublic: serverKey.Public,
 			Paths:        []client.Path{{Name: "main", Transport: transport.TCP, Dial: tcp.Dialer(ln.Addr().String()), EnsureIdle: 2}},
-			Proxies:      []client.Proxy{{Name: "echo", Local: echoServer(t), RemotePort: port}},
+			Proxies:      []client.Proxy{{Name: "echo", Local: echoServer(t)}},
 			Pool:         client.PoolOptions{PingInterval: time.Second, CheckInterval: time.Second},
 			Logger:       logger(),
 			RemotePprof:  true,

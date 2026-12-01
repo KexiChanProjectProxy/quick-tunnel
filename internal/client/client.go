@@ -37,11 +37,11 @@ type Path struct {
 	EnsureIdle int
 }
 
-// Proxy is a local service exposed on a server port.
+// Proxy is a local service the client exposes through the server. The
+// server's configuration decides where it listens for the proxy's name.
 type Proxy struct {
 	Name        string
 	Local       string
-	RemotePort  int
 	Zstd        bool
 	ZstdLevel   compress.Level
 	DialTimeout time.Duration
@@ -292,7 +292,7 @@ func (c *Client) runSession(ctx context.Context) error {
 	reg := proto.Register{}
 	for _, px := range c.cfg.Proxies {
 		reg.Proxies = append(reg.Proxies, proto.ProxySpec{
-			Name: px.Name, RemotePort: px.RemotePort, Zstd: px.Zstd, ZstdLevel: px.ZstdLevel.String(),
+			Name: px.Name, Zstd: px.Zstd, ZstdLevel: px.ZstdLevel.String(),
 		})
 	}
 	body, _ := json.Marshal(reg)
@@ -313,7 +313,7 @@ func (c *Client) runSession(ctx context.Context) error {
 	}
 	for _, r := range ack.Results {
 		if r.OK {
-			c.log.Info("proxy registered", "proxy", r.Name)
+			c.log.Info("proxy registered", "proxy", r.Name, "server_addr", r.Listen)
 		} else {
 			c.log.Error("proxy refused by the server", "proxy", r.Name, "err", r.Error)
 		}

@@ -27,7 +27,7 @@ paths:
 
 # To connect to several servers at once, replace paths with servers. The
 # servers must share one configuration: the same server key, this client's
-# public key and the same allowed ports. Each server gets its own session
+# public key and the same services. Each server gets its own session
 # and pools, and serves every proxy below on its own address.
 #
 # servers:
@@ -56,12 +56,12 @@ pool:
   max_conns: 128
   disable_reuse: false
 
+# Each proxy's name must match a service the server lists for this client;
+# the server's service decides the address users connect to.
 proxies:
   - name: ssh
     local: 127.0.0.1:22
-    remote_port: 2222
   - name: intranet-web
     local: 10.0.0.5:80
-    remote_port: 10080
     zstd: fastest             # true, false, fastest, default or better
     dial_timeout: 3s

@@ -1,6 +1,7 @@
 // Package server is the public side of the tunnel. It accepts control and
-// work connections from clients, listens on the ports of the proxies they
-// register, and places each user connection on an idle work connection.
+// work connections from clients, listens on the address it configures for
+// each proxy they register, and places each user connection on an idle work
+// connection.
 package server
 
 import (
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,25 +26,30 @@ import (
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/stream"
 )
 
-// PortRange is an inclusive range of ports.
-type PortRange struct{ Lo, Hi int }
+// Service is a proxy a client may register, and the address the server
+// listens on for it. The server, not the client, decides the address.
+type Service struct {
+	Name   string
+	Listen string // host:port
+}
 
 // ClientAuth is a client the server accepts.
 type ClientAuth struct {
 	Name      string
 	PublicKey []byte
-	Ports     []PortRange
+	// Services are the proxies the client may register, by name.
+	Services []Service
 	// MaxConns bounds the client's work connections; 0 means DefaultMaxConns.
 	MaxConns int
 }
 
-func (c *ClientAuth) portAllowed(p int) bool {
-	for _, r := range c.Ports {
-		if p >= r.Lo && p <= r.Hi {
-			return true
+func (c *ClientAuth) service(name string) (Service, bool) {
+	for _, s := range c.Services {
+		if s.Name == name {
+			return s, true
 		}
 	}
-	return false
+	return Service{}, false
 }
 
 // Listener is a transport listener and the transport name it speaks.
@@ -67,8 +74,6 @@ type Config struct {
 	Static    noise.DHKey
 	Listeners []Listener
 	Clients   []ClientAuth
-	// ProxyBind is the address proxy ports listen on; default all.
-	ProxyBind string
 	// OpenTimeout bounds how long a user connection waits for a work
 	// connection, retries included.
 	OpenTimeout time.Duration
@@ -107,7 +112,6 @@ type Server struct {
 	mu       sync.Mutex
 	sessions map[string]*session // by public key: the active session
 	pending  map[string]*session // by session id: awaiting REGISTER
-	ports    map[int]*session    // proxy ports in use
 
 	// Counters that outlive sessions, so they do not reset when a client
 	// reconnects.
@@ -142,15 +146,37 @@ func New(cfg Config) (*Server, error) {
 		clients:  make(map[string]*ClientAuth),
 		sessions: make(map[string]*session),
 		pending:  make(map[string]*session),
-		ports:    make(map[int]*session),
 
 		proxyStats:  make(map[proxyKey]*proxyStats),
 		workAccepts: make(map[workKey]*atomic.Int64),
 	}
+	listens := map[string]string{} // listen address -> client
 	for i := range cfg.Clients {
 		c := &cfg.Clients[i]
 		if len(c.PublicKey) != secure.KeyLen {
 			return nil, fmt.Errorf("server: client %q has no valid public key", c.Name)
+		}
+		names := map[string]bool{}
+		for _, sv := range c.Services {
+			if sv.Name == "" || sv.Listen == "" {
+				return nil, fmt.Errorf("server: client %q: a service needs a name and a listen address", c.Name)
+			}
+			if strings.HasPrefix(sv.Name, proto.ReservedPrefix) {
+				return nil, fmt.Errorf("server: client %q: service names starting with %q are reserved", c.Name, proto.ReservedPrefix)
+			}
+			if names[sv.Name] {
+				return nil, fmt.Errorf("server: client %q: service %q defined twice", c.Name, sv.Name)
+			}
+			names[sv.Name] = true
+			if _, port, err := net.SplitHostPort(sv.Listen); err != nil {
+				return nil, fmt.Errorf("server: client %q: service %q: listen: %w", c.Name, sv.Name, err)
+			} else if port != "0" {
+				if owner, dup := listens[sv.Listen]; dup {
+					return nil, fmt.Errorf("server: client %q: service %q: listen address %s is also used by client %q",
+						c.Name, sv.Name, sv.Listen, owner)
+				}
+				listens[sv.Listen] = c.Name
+			}
 		}
 		if c.MaxConns <= 0 {
 			c.MaxConns = DefaultMaxConns
@@ -331,30 +357,6 @@ func (s *Server) runControl(sc *secure.Conn, acc accepted) {
 	if s.sessions[string(acc.client.PublicKey)] == ss {
 		delete(s.sessions, string(acc.client.PublicKey))
 	}
-	for port, owner := range s.ports {
-		if owner == ss {
-			delete(s.ports, port)
-		}
-	}
-	s.mu.Unlock()
-}
-
-// reservePort claims a proxy port for ss.
-func (s *Server) reservePort(ss *session, port int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if owner := s.ports[port]; owner != nil && owner != ss {
-		return fmt.Errorf("port %d is in use by client %q", port, owner.client.Name)
-	}
-	s.ports[port] = ss
-	return nil
-}
-
-func (s *Server) releasePort(ss *session, port int) {
-	s.mu.Lock()
-	if s.ports[port] == ss {
-		delete(s.ports, port)
-	}
 	s.mu.Unlock()
 }
 
@@ -376,6 +378,31 @@ func (s *Server) PoolStats() map[string]PoolStat {
 	out := make(map[string]PoolStat, len(all))
 	for _, ss := range all {
 		out[ss.client.Name] = ss.stats()
+	}
+	return out
+}
+
+// ProxyAddrs maps each proxy of the named client's session to the address
+// the server listens on for it; nil when the client is not connected.
+func (s *Server) ProxyAddrs(client string) map[string]string {
+	s.mu.Lock()
+	var ss *session
+	for _, x := range s.sessions {
+		if x.client.Name == client {
+			ss = x
+		}
+	}
+	s.mu.Unlock()
+	if ss == nil {
+		return nil
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	out := make(map[string]string, len(ss.proxies))
+	for name, p := range ss.proxies {
+		if !strings.HasPrefix(name, proto.ReservedPrefix) {
+			out[name] = p.addr
+		}
 	}
 	return out
 }

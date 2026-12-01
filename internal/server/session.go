@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -46,6 +45,7 @@ type session struct {
 
 type proxy struct {
 	spec  proto.ProxySpec
+	addr  string // the address the proxy listens on
 	level compress.Level
 	ln    net.Listener
 	stats *proxyStats // nil for internal proxies
@@ -125,57 +125,58 @@ func (ss *session) register(reg proto.Register) proto.RegisterAck {
 	var ack proto.RegisterAck
 	for _, spec := range reg.Proxies {
 		res := proto.RegisterResult{Name: spec.Name}
-		if err := ss.addProxy(spec); err != nil {
+		if addr, err := ss.addProxy(spec); err != nil {
 			res.Error = err.Error()
-			ss.log.Warn("proxy refused", "proxy", spec.Name, "port", spec.RemotePort, "err", err)
+			ss.log.Warn("proxy refused", "proxy", spec.Name, "err", err)
 		} else {
-			res.OK = true
-			ss.log.Info("proxy listening", "proxy", spec.Name, "port", spec.RemotePort, "zstd", spec.Zstd)
+			res.OK, res.Listen = true, addr
+			ss.log.Info("proxy listening", "proxy", spec.Name, "addr", addr, "zstd", spec.Zstd)
 		}
 		ack.Results = append(ack.Results, res)
 	}
 	return ack
 }
 
-func (ss *session) addProxy(spec proto.ProxySpec) error {
+// addProxy listens for spec on the address the server configures for the
+// service of that name and returns the address it listens on.
+func (ss *session) addProxy(spec proto.ProxySpec) (string, error) {
 	if spec.Name == "" {
-		return errors.New("proxy has no name")
+		return "", errors.New("proxy has no name")
 	}
 	if strings.HasPrefix(spec.Name, proto.ReservedPrefix) {
-		return fmt.Errorf("proxy names starting with %q are reserved", proto.ReservedPrefix)
+		return "", fmt.Errorf("proxy names starting with %q are reserved", proto.ReservedPrefix)
 	}
-	if !ss.client.portAllowed(spec.RemotePort) {
-		return fmt.Errorf("port %d is not allowed for this client", spec.RemotePort)
+	svc, ok := ss.client.service(spec.Name)
+	if !ok {
+		return "", fmt.Errorf("no service %q is configured for this client on the server", spec.Name)
 	}
 	level, err := compress.ParseLevel(spec.ZstdLevel)
 	if err != nil {
-		return err
+		return "", err
 	}
 	ss.mu.Lock()
 	_, dup := ss.proxies[spec.Name]
 	ss.mu.Unlock()
 	if dup {
-		return fmt.Errorf("proxy %q registered twice", spec.Name)
+		return "", fmt.Errorf("proxy %q registered twice", spec.Name)
 	}
-	if err := ss.srv.reservePort(ss, spec.RemotePort); err != nil {
-		return err
-	}
-	ln, err := net.Listen("tcp", net.JoinHostPort(ss.srv.cfg.ProxyBind, strconv.Itoa(spec.RemotePort)))
+	ln, err := net.Listen("tcp", svc.Listen)
 	if err != nil {
-		ss.srv.releasePort(ss, spec.RemotePort)
-		return err
+		return "", err
 	}
-	p := &proxy{spec: spec, level: level, ln: ln, stats: ss.srv.proxyStatsFor(ss.client.Name, spec, level)}
+	addr := ln.Addr().String()
+	port := ln.Addr().(*net.TCPAddr).Port
+	p := &proxy{spec: spec, addr: addr, level: level, ln: ln, stats: ss.srv.proxyStatsFor(ss.client.Name, spec.Name, port, spec.Zstd, level)}
 	ss.mu.Lock()
 	if ss.closed {
 		ss.mu.Unlock()
 		_ = ln.Close()
-		return errors.New("session closed")
+		return "", errors.New("session closed")
 	}
 	ss.proxies[spec.Name] = p
 	ss.mu.Unlock()
 	go ss.acceptUsers(p)
-	return nil
+	return addr, nil
 }
 
 func (ss *session) acceptUsers(p *proxy) {
@@ -210,7 +211,6 @@ func (ss *session) close(reason string) {
 	_ = ss.ctrl.Close()
 	for _, p := range proxies {
 		_ = p.ln.Close()
-		ss.srv.releasePort(ss, p.spec.RemotePort)
 	}
 	for _, wc := range conns {
 		_ = wc.Close()

@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -129,10 +128,11 @@ type Server struct {
 	// /debug/pprof/ and /clients/<name>/debug/pprof/.
 	Metrics string `yaml:"metrics"`
 	// Pprof defaults to on; profiles cost nothing until requested.
-	Pprof        *bool          `yaml:"pprof"`
-	Noise        Noise          `yaml:"noise"`
-	Listen       []ListenSpec   `yaml:"listen"`
-	Clients      []ClientSpec   `yaml:"clients"`
+	Pprof   *bool        `yaml:"pprof"`
+	Noise   Noise        `yaml:"noise"`
+	Listen  []ListenSpec `yaml:"listen"`
+	Clients []ClientSpec `yaml:"clients"`
+	// ProxyBind is no longer used: each service names its listen address.
 	ProxyBind    string         `yaml:"proxy_bind"`
 	Pool         ServerPoolSpec `yaml:"pool"`
 	Stream       StreamOptions  `yaml:"stream"`
@@ -160,10 +160,21 @@ type ServerTLS struct {
 
 // ClientSpec is one authorized client.
 type ClientSpec struct {
-	Name         string      `yaml:"name"`
-	PublicKey    string      `yaml:"public_key"`
-	AllowedPorts []PortRange `yaml:"allowed_ports"`
-	MaxConns     int         `yaml:"max_conns"`
+	Name      string `yaml:"name"`
+	PublicKey string `yaml:"public_key"`
+	// Services are the proxies the client may register and where the
+	// server listens for each one.
+	Services []ServiceSpec `yaml:"services"`
+	// AllowedPorts is no longer used: services replace it.
+	AllowedPorts yaml.Node `yaml:"allowed_ports"`
+	MaxConns     int       `yaml:"max_conns"`
+}
+
+// ServiceSpec is one proxy a client may register, by name, and the address
+// the server listens on for it.
+type ServiceSpec struct {
+	Name   string `yaml:"name"`
+	Listen string `yaml:"listen"`
 }
 
 // ServerPoolSpec tunes the server side of the pool.
@@ -171,24 +182,6 @@ type ServerPoolSpec struct {
 	OpenTimeout    time.Duration `yaml:"open_timeout"`
 	OpenAckTimeout time.Duration `yaml:"open_ack_timeout"`
 	ProbeInterval  time.Duration `yaml:"probe_interval"`
-}
-
-// PortRange is a port or "lo-hi" in YAML.
-type PortRange server.PortRange
-
-func (p *PortRange) UnmarshalYAML(n *yaml.Node) error {
-	s := strings.TrimSpace(n.Value)
-	lo, hi, ok := strings.Cut(s, "-")
-	if !ok {
-		hi = lo
-	}
-	l, err1 := strconv.Atoi(strings.TrimSpace(lo))
-	h, err2 := strconv.Atoi(strings.TrimSpace(hi))
-	if err1 != nil || err2 != nil || l < 1 || h > 65535 || l > h {
-		return fmt.Errorf("line %d: bad port range %q", n.Line, s)
-	}
-	*p = PortRange{Lo: l, Hi: h}
-	return nil
 }
 
 // LoadServer reads a server configuration file.
@@ -210,7 +203,6 @@ func (c *Server) Build(ctx context.Context, log *slog.Logger) (server.Config, er
 	cfg = server.Config{
 		Suite:          c.Noise.Cipher,
 		Static:         kp,
-		ProxyBind:      c.ProxyBind,
 		OpenTimeout:    c.Pool.OpenTimeout,
 		OpenAckTimeout: c.Pool.OpenAckTimeout,
 		ProbeInterval:  c.Pool.ProbeInterval,
@@ -221,14 +213,27 @@ func (c *Server) Build(ctx context.Context, log *slog.Logger) (server.Config, er
 	if c.MaxClockSkew != nil {
 		cfg.MaxClockSkew = *c.MaxClockSkew
 	}
+	if c.ProxyBind != "" {
+		return cfg, errors.New("proxy_bind is no longer supported: give each service under clients[].services its own listen address")
+	}
 	for i, cl := range c.Clients {
+		if !cl.AllowedPorts.IsZero() {
+			return cfg, fmt.Errorf("clients[%d] %q: allowed_ports is no longer supported: "+
+				"list the client's services, each with a name and a listen address", i, cl.Name)
+		}
 		pub, err := secure.DecodeKey(cl.PublicKey)
 		if err != nil {
 			return cfg, fmt.Errorf("clients[%d] %q: public_key: %w", i, cl.Name, err)
 		}
 		auth := server.ClientAuth{Name: cl.Name, PublicKey: pub, MaxConns: cl.MaxConns}
-		for _, r := range cl.AllowedPorts {
-			auth.Ports = append(auth.Ports, server.PortRange(r))
+		for j, sv := range cl.Services {
+			if sv.Name == "" || sv.Listen == "" {
+				return cfg, fmt.Errorf("clients[%d] %q: services[%d]: name and listen are required", i, cl.Name, j)
+			}
+			if _, _, err := net.SplitHostPort(sv.Listen); err != nil {
+				return cfg, fmt.Errorf("clients[%d] %q: services[%d] %q: listen: %w", i, cl.Name, j, sv.Name, err)
+			}
+			auth.Services = append(auth.Services, server.Service{Name: sv.Name, Listen: sv.Listen})
 		}
 		cfg.Clients = append(cfg.Clients, auth)
 	}
@@ -296,7 +301,7 @@ type Client struct {
 	// several servers at once.
 	Paths []PathSpec `yaml:"paths"`
 	// Servers lists servers that share one configuration: the same
-	// server key, the same authorized client key and the same ports.
+	// server key, the same authorized client key and the same services.
 	// The client keeps a session and pools to each of them.
 	Servers []ServerSpec   `yaml:"servers"`
 	Pool    ClientPoolSpec `yaml:"pool"`
@@ -350,10 +355,13 @@ type ClientPoolSpec struct {
 	DisableReuse   bool          `yaml:"disable_reuse"`
 }
 
-// ProxySpec is one exposed local service.
+// ProxySpec is one exposed local service. The server's service of the same
+// name decides where it listens.
 type ProxySpec struct {
-	Name        string        `yaml:"name"`
-	Local       string        `yaml:"local"`
+	Name  string `yaml:"name"`
+	Local string `yaml:"local"`
+	// RemotePort is no longer used and is accepted so old files still
+	// load: the server decides the address.
 	RemotePort  int           `yaml:"remote_port"`
 	Zstd        ZstdSetting   `yaml:"zstd"`
 	DialTimeout time.Duration `yaml:"dial_timeout"`
@@ -431,11 +439,15 @@ func (c *Client) Build(log *slog.Logger) ([]client.Config, error) {
 		},
 	}
 	for i, p := range c.Proxies {
-		if p.Name == "" || p.Local == "" || p.RemotePort <= 0 {
-			return nil, fmt.Errorf("proxies[%d]: name, local and remote_port are required", i)
+		if p.Name == "" || p.Local == "" {
+			return nil, fmt.Errorf("proxies[%d]: name and local are required", i)
+		}
+		if p.RemotePort != 0 {
+			log.Warn("remote_port is ignored: the server's services decide where each proxy listens",
+				"proxy", p.Name, "remote_port", p.RemotePort)
 		}
 		base.Proxies = append(base.Proxies, client.Proxy{
-			Name: p.Name, Local: p.Local, RemotePort: p.RemotePort,
+			Name: p.Name, Local: p.Local,
 			Zstd: p.Zstd.Enabled, ZstdLevel: p.Zstd.Level, DialTimeout: p.DialTimeout,
 		})
 	}
