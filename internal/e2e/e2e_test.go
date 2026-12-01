@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,11 +97,13 @@ type tunnel struct {
 type setup struct {
 	transport  string
 	tls        bool
-	proxies    []client.Proxy // RemotePort 0 picks a free port
+	proxies    []client.Proxy // the server listens for each on a free port
 	pool       client.PoolOptions
 	ensureIdle int
 	pprof      bool
 	listenAddr string
+	// unserved names proxies the server has no service for.
+	unserved []string
 }
 
 func (s *setup) defaults() {
@@ -166,14 +169,17 @@ func startServer(t *testing.T, tn *tunnel, s setup) string {
 	if s.transport == transport.HTTPUpgrade {
 		ln = httpupgrade.NewListener(ln, httpupgrade.ServerOptions{Options: httpupgrade.Options{Path: "/tunnel"}})
 	}
+	var services []server.Service
+	for name, port := range tn.ports {
+		services = append(services, server.Service{Name: name, Listen: fmt.Sprintf("127.0.0.1:%d", port)})
+	}
 	srv, err := server.New(server.Config{
 		Suite:     secure.SuiteAESGCM,
 		Static:    tn.serverKey,
 		Listeners: []server.Listener{{Listener: ln, Transport: s.transport}},
 		Clients: []server.ClientAuth{{
-			Name: "office", PublicKey: tn.clientKey.Public, Ports: []server.PortRange{{Lo: 1024, Hi: 65535}},
+			Name: "office", PublicKey: tn.clientKey.Public, Services: services,
 		}},
-		ProxyBind:     "127.0.0.1",
 		ProbeInterval: time.Second,
 		Logger:        logger(),
 	})
@@ -198,6 +204,11 @@ func newTunnel(t *testing.T, s setup) *tunnel {
 	tn := &tunnel{ports: map[string]int{}}
 	tn.serverKey, _ = secure.GenerateKeypair()
 	tn.clientKey, _ = secure.GenerateKeypair()
+	for _, p := range s.proxies {
+		if !slices.Contains(s.unserved, p.Name) {
+			tn.ports[p.Name] = freePort(t)
+		}
+	}
 	addr := startServer(t, tn, s)
 
 	dial := tcp.Dialer(addr)
@@ -209,12 +220,6 @@ func newTunnel(t *testing.T, s setup) *tunnel {
 	}
 	if s.transport == transport.HTTPUpgrade {
 		dial = httpupgrade.Dialer(dial, httpupgrade.Options{Path: "/tunnel"}, "localhost")
-	}
-	for i := range s.proxies {
-		if s.proxies[i].RemotePort == 0 {
-			s.proxies[i].RemotePort = freePort(t)
-		}
-		tn.ports[s.proxies[i].Name] = s.proxies[i].RemotePort
 	}
 	cli, err := client.New(client.Config{
 		Suite:        secure.SuiteAESGCM,
@@ -422,6 +427,27 @@ func TestReconnectAfterServerRestart(t *testing.T) {
 	tn.waitIdle(t, 1)
 	if err := echoOnce(tn.addr("echo"), []byte("after")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// The server, not the client, decides where a proxy listens, and refuses a
+// proxy it has no service for.
+func TestServerDecidesListenAddress(t *testing.T) {
+	tn := newTunnel(t, setup{
+		proxies: []client.Proxy{
+			{Name: "echo", Local: echoServer(t)},
+			{Name: "ghost", Local: echoServer(t)},
+		},
+		unserved: []string{"ghost"},
+	})
+	if err := echoOnce(tn.addr("echo"), []byte("served")); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(tn.srv.ProxyAddrs("office")); n != 1 {
+		t.Fatalf("server listens for %d proxies, want 1: %v", n, tn.srv.ProxyAddrs("office"))
+	}
+	if got, want := tn.srv.ProxyAddrs("office")["echo"], tn.addr("echo"); got != want {
+		t.Fatalf("echo listens on %q, want %q", got, want)
 	}
 }
 

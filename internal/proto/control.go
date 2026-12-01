@@ -56,12 +56,13 @@ type Register struct {
 }
 
 // ProxySpec describes one proxy a client asks the server to expose. The
-// zstd settings here are authoritative for every stream of the proxy.
+// server looks the name up in its own configuration, which decides the
+// address the proxy listens on. The zstd settings here are authoritative for
+// every stream of the proxy.
 type ProxySpec struct {
-	Name       string `json:"name"`
-	RemotePort int    `json:"remote_port"`
-	Zstd       bool   `json:"zstd,omitempty"`
-	ZstdLevel  string `json:"zstd_level,omitempty"`
+	Name      string `json:"name"`
+	Zstd      bool   `json:"zstd,omitempty"`
+	ZstdLevel string `json:"zstd_level,omitempty"`
 }
 
 // RegisterAck is the body of a REGISTER_ACK frame.
@@ -74,6 +75,8 @@ type RegisterResult struct {
 	Name  string `json:"name"`
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	// Listen is the address the server listens on for the proxy, when OK.
+	Listen string `json:"listen,omitempty"`
 }
 
 // NeedConns asks the client for more work connections: the server has

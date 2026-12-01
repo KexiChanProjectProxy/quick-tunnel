@@ -1,9 +1,9 @@
 # quick-tunnel
 
 A TCP reverse tunnel in Go. A client inside a private network keeps
-connections to a public server. The server listens on a port for each
-service the client registers, and forwards each user connection to that
-service through the tunnel.
+connections to a public server. The server listens for each service the
+client registers, on an address the server's configuration sets, and
+forwards each user connection to that service through the tunnel.
 
 - **Transports**: plain TCP, or an HTTP/1.1 upgrade in the style of
   sing-box's v2ray-httpupgrade, either one optionally inside TLS.
@@ -44,15 +44,18 @@ go build -o qt ./cmd/qt
 ```
 
 Fill the keys into copies of `examples/server.yaml` and
-`examples/client.yaml`. The server lists each client's public key and the
-ports it may use. The client names the server's public key.
+`examples/client.yaml`. The server lists each client's public key and its
+services, each with a name and the address the server listens on for it.
+The client names the server's public key and, for each proxy, the service
+name and the local address to forward to. The client does not choose the
+listen address: a proxy whose name the server does not list is refused.
 
 ```sh
 ./qt server -c server.yaml
 ./qt client -c client.yaml
 ```
 
-To connect one client to several servers, give every server the same `noise.private_key`, the same `clients` entry and the same ports, and list them under `servers:` in the client file instead of `paths:`.
+To connect one client to several servers, give every server the same `noise.private_key` and the same `clients` entry with the same service names, and list them under `servers:` in the client file instead of `paths:`.
 Each entry has a `name`, used in the client's logs, and its own `paths`.
 The pool and proxy settings apply to each server separately, so `max_conns` and `ensure_idle` count per server.
 Each server reports this client under the name it knows the client by.

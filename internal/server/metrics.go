@@ -57,9 +57,9 @@ func (p *proxyStats) userEnd() {
 	}
 }
 
-func (s *Server) proxyStatsFor(client string, spec proto.ProxySpec, level compress.Level) *proxyStats {
-	k := proxyKey{client: client, proxy: spec.Name, port: spec.RemotePort, zstd: "off"}
-	if spec.Zstd {
+func (s *Server) proxyStatsFor(client, proxy string, port int, zstd bool, level compress.Level) *proxyStats {
+	k := proxyKey{client: client, proxy: proxy, port: port, zstd: "off"}
+	if zstd {
 		k.zstd = level.String()
 	}
 	s.statMu.Lock()

@@ -40,7 +40,7 @@ func TestExamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sc.Clients) != 1 || len(sc.Clients[0].AllowedPorts) != 2 || sc.Clients[0].AllowedPorts[1].Hi != 10100 {
+	if len(sc.Clients) != 1 || len(sc.Clients[0].Services) != 2 || sc.Clients[0].Services[1].Listen != "127.0.0.1:10080" {
 		t.Fatalf("clients: %+v", sc.Clients)
 	}
 	sc.Listen[1].TLS = nil // the example certificate files do not exist here
@@ -85,7 +85,7 @@ func TestMultipleServers(t *testing.T) {
 	ck, _ := secure.GenerateKeypair()
 	head := "noise:\n  private_key: " + secure.EncodeKey(ck.Private) +
 		"\n  server_public_key: " + secure.EncodeKey(sk.Public) +
-		"\nproxies:\n  - {name: ssh, local: 127.0.0.1:22, remote_port: 2222}\n"
+		"\nproxies:\n  - {name: ssh, local: 127.0.0.1:22}\n"
 	load := func(body string) ([]client.Config, error) {
 		p := filepath.Join(t.TempDir(), "c.yaml")
 		_ = os.WriteFile(p, []byte(head+body), 0o600)
@@ -110,7 +110,7 @@ func TestMultipleServers(t *testing.T) {
 		t.Fatalf("servers: %+v", cfgs)
 	}
 	for _, c := range cfgs {
-		if len(c.Proxies) != 1 || c.Proxies[0].RemotePort != 2222 || string(c.ServerPublic) != string(sk.Public) {
+		if len(c.Proxies) != 1 || c.Proxies[0].Name != "ssh" || string(c.ServerPublic) != string(sk.Public) {
 			t.Fatalf("server %q: %+v", c.Name, c)
 		}
 	}
@@ -123,6 +123,40 @@ func TestMultipleServers(t *testing.T) {
 		"bad path":          "servers: [{name: x, paths: [{addr: nope}]}]\n",
 	} {
 		if _, err := load(body); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestServerServices(t *testing.T) {
+	sk, _ := secure.GenerateKeypair()
+	ck, _ := secure.GenerateKeypair()
+	head := "noise: {private_key: " + secure.EncodeKey(sk.Private) + "}\nlisten: [{addr: 127.0.0.1:0}]\n"
+	client := "clients:\n  - name: office\n    public_key: " + secure.EncodeKey(ck.Public) + "\n"
+	build := func(body string) error {
+		p := filepath.Join(t.TempDir(), "s.yaml")
+		_ = os.WriteFile(p, []byte(head+body), 0o600)
+		c, err := LoadServer(p)
+		if err != nil {
+			return err
+		}
+		cfg, err := c.Build(context.Background(), slog.Default())
+		for _, l := range cfg.Listeners {
+			l.Close()
+		}
+		return err
+	}
+	if err := build(client + "    services: [{name: ssh, listen: 0.0.0.0:2222}]\n"); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		"allowed_ports": client + "    allowed_ports: [2222]\n",
+		"proxy_bind":    client + "proxy_bind: 0.0.0.0\n",
+		"no listen":     client + "    services: [{name: ssh}]\n",
+		"no name":       client + "    services: [{listen: 0.0.0.0:2222}]\n",
+		"bad listen":    client + "    services: [{name: ssh, listen: nope}]\n",
+	} {
+		if err := build(body); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
