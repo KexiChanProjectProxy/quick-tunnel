@@ -25,6 +25,26 @@ paths:
       server_name: cdn.example.com
     ensure_idle: 2
 
+# To connect to several servers at once, replace paths with servers. The
+# servers must share one configuration: the same server key, this client's
+# public key and the same allowed ports. Each server gets its own session
+# and pools, and serves every proxy below on its own address.
+#
+# servers:
+#   - name: hk
+#     paths:
+#       - name: direct
+#         addr: hk.example.com:7000
+#   - name: jp
+#     paths:
+#       - name: direct
+#         addr: jp.example.com:7000
+#       - name: cdn
+#         transport: httpupgrade
+#         addr: cdn-jp.example.com:443
+#         path: /tunnel
+#         tls: {}
+
 pool:
   min_idle: 4                 # idle connections kept past idle_timeout
   ensure_idle_create_rate: 4  # new connections per maintenance pass and path

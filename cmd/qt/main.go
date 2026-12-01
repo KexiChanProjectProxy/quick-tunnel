@@ -118,18 +118,22 @@ func runClient(args []string) error {
 		return err
 	}
 	slog.SetDefault(log)
-	cfg, err := c.Build(log)
+	cfgs, err := c.Build(log)
 	if err != nil {
 		return err
 	}
-	cfg.Version = version
-	cl, err := client.New(cfg)
-	if err != nil {
-		return err
+	var clients []*client.Client
+	for _, cfg := range cfgs {
+		cfg.Version = version
+		cl, err := client.New(cfg)
+		if err != nil {
+			return err
+		}
+		clients = append(clients, cl)
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return cl.Run(ctx)
+	return client.RunAll(ctx, clients)
 }
 
 func genkey() error {

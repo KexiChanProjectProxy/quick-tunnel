@@ -26,6 +26,9 @@ service through the tunnel.
   example directly and through a CDN, with a pool per path. The server
   places each user connection on the idle tunnel connection with the
   lowest measured round-trip time.
+- **Multiple servers**: one client can connect to several servers that
+  share a configuration, each with its own session and pools, so every
+  server exposes the same proxies and losing one leaves the others working.
 - **Metrics on the server only**: the server's Prometheus endpoint covers
   the server and every connected client. Clients report over the control
   connection and listen on no port. The server can also profile clients
@@ -48,6 +51,14 @@ ports it may use. The client names the server's public key.
 ./qt server -c server.yaml
 ./qt client -c client.yaml
 ```
+
+To connect one client to several servers, give every server the same
+`noise.private_key`, the same `clients` entry and the same ports, and list
+them under `servers:` in the client file instead of `paths:`. Each entry
+has a `name`, used in the client's logs, and its own `paths`. The pool and
+proxy settings apply to each server separately, so `max_conns` and
+`ensure_idle` count per server. Each server reports this client under the
+name it knows the client by, and sees only the streams it carried.
 
 ## How it works
 
@@ -158,5 +169,6 @@ orders, resets from either side or both, a reset after a half-close, the
 drain budget, and a stale frame. Each case runs with and without zstd, and
 each checks that the connection is reusable afterwards. The end-to-end tests
 run a server and a client in one process. They cover reuse, bursts beyond
-the pool, HTTP keep-alive, httpupgrade over TLS, a server restart and remote
-pprof.
+the pool, HTTP keep-alive, httpupgrade over TLS, a server restart, remote
+pprof, and one client serving several servers, one of which stops while
+the other keeps serving.

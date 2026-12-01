@@ -71,8 +71,13 @@ type PoolOptions struct {
 	DisableReuse bool
 }
 
-// Config configures a Client.
+// Config configures a Client. A Client keeps one session to one server;
+// a process that serves several servers runs one Client for each, see
+// RunAll.
 type Config struct {
+	// Name identifies the server in logs when the process connects to
+	// several; empty for a single server.
+	Name         string
 	Suite        secure.Suite
 	Static       noise.DHKey
 	ServerPublic []byte
@@ -114,24 +119,27 @@ type Client struct {
 	// Counters that outlive sessions, reported in STATS.
 	proxyStats map[string]*proxyCounters
 	dialFails  map[string]*atomic.Int64 // by path name
+}
 
+// The in-process pprof server is shared by every Client in the process.
+var (
 	pprofOnce sync.Once
 	pprofLn   *pipe.Listener
-}
+)
 
 // dialPprof connects to the in-process pprof server, started on first use.
 func (c *Client) dialPprof() (net.Conn, error) {
-	c.pprofOnce.Do(func() {
-		c.pprofLn = pipe.NewListener()
+	pprofOnce.Do(func() {
+		pprofLn = pipe.NewListener()
 		mux := http.NewServeMux()
 		mux.HandleFunc("/debug/pprof/", pprof.Index)
 		mux.HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
 		mux.HandleFunc("/debug/pprof/profile", pprof.Profile)
 		mux.HandleFunc("/debug/pprof/symbol", pprof.Symbol)
 		mux.HandleFunc("/debug/pprof/trace", pprof.Trace)
-		go func() { _ = (&http.Server{Handler: mux}).Serve(c.pprofLn) }()
+		go func() { _ = (&http.Server{Handler: mux}).Serve(pprofLn) }()
 	})
-	return c.pprofLn.Dial()
+	return pprofLn.Dial()
 }
 
 // New checks cfg and returns a client.
@@ -160,6 +168,9 @@ func New(cfg Config) (*Client, error) {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.Name != "" {
+		cfg.Logger = cfg.Logger.With("server", cfg.Name)
 	}
 	c := &Client{
 		cfg: cfg, log: cfg.Logger, proxies: make(map[string]*Proxy),
@@ -206,6 +217,27 @@ func (c *Client) Run(ctx context.Context) error {
 		}
 		backoff = min(2*backoff, maxBackoff)
 	}
+}
+
+// Name is the server name from Config.
+func (c *Client) Name() string { return c.cfg.Name }
+
+// RunAll runs every client until ctx ends. Each keeps its own session to
+// its own server, so one server going down does not affect the others.
+func RunAll(ctx context.Context, clients []*Client) error {
+	var wg sync.WaitGroup
+	errs := make([]error, len(clients))
+	for i, c := range clients {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := c.Run(ctx); err != nil {
+				errs[i] = fmt.Errorf("server %q: %w", c.cfg.Name, err)
+			}
+		}()
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 func (c *Client) hello(role, sid, path string) []byte {
