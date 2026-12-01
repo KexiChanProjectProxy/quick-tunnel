@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -25,6 +26,11 @@ func TestMultipleServers(t *testing.T) {
 	clientKey, _ := secure.GenerateKeypair()
 	port := freePort(t)
 	binds := []string{"127.0.0.1", "127.0.0.2"} // the same port on each
+	if ln, err := net.Listen("tcp", binds[1]+":0"); err != nil {
+		t.Skipf("no second loopback address (Linux routes all of 127/8): %v", err)
+	} else {
+		ln.Close()
+	}
 
 	type srvState struct {
 		srv    *server.Server
@@ -86,13 +92,11 @@ func TestMultipleServers(t *testing.T) {
 		clients = append(clients, cl)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	runDone := make(chan error, 1)
-	go func() { runDone <- client.RunAll(ctx, clients) }()
+	runDone := make(chan struct{})
+	go func() { client.RunAll(ctx, clients); close(runDone) }()
 	t.Cleanup(func() {
 		cancel()
-		if err := <-runDone; err != nil {
-			t.Error(err)
-		}
+		<-runDone
 		for _, st := range srvs {
 			stop(st)
 		}

@@ -52,13 +52,12 @@ ports it may use. The client names the server's public key.
 ./qt client -c client.yaml
 ```
 
-To connect one client to several servers, give every server the same
-`noise.private_key`, the same `clients` entry and the same ports, and list
-them under `servers:` in the client file instead of `paths:`. Each entry
-has a `name`, used in the client's logs, and its own `paths`. The pool and
-proxy settings apply to each server separately, so `max_conns` and
-`ensure_idle` count per server. Each server reports this client under the
-name it knows the client by, and sees only the streams it carried.
+To connect one client to several servers, give every server the same `noise.private_key`, the same `clients` entry and the same ports, and list them under `servers:` in the client file instead of `paths:`.
+Each entry has a `name`, used in the client's logs, and its own `paths`.
+The pool and proxy settings apply to each server separately, so `max_conns` and `ensure_idle` count per server.
+Each server reports this client under the name it knows the client by.
+Its pool and per-proxy figures cover only the connections and streams that server carried,
+while the process figures (CPU, memory, Go runtime, zstd codec pools) are the whole client process and are the same on every server.
 
 ## How it works
 

@@ -133,7 +133,8 @@ func runClient(args []string) error {
 	}
 	ctx, cancel := signalContext()
 	defer cancel()
-	return client.RunAll(ctx, clients)
+	client.RunAll(ctx, clients)
+	return nil
 }
 
 func genkey() error {
