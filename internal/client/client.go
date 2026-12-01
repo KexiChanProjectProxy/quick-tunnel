@@ -219,25 +219,18 @@ func (c *Client) Run(ctx context.Context) error {
 	}
 }
 
-// Name is the server name from Config.
-func (c *Client) Name() string { return c.cfg.Name }
-
 // RunAll runs every client until ctx ends. Each keeps its own session to
 // its own server, so one server going down does not affect the others.
-func RunAll(ctx context.Context, clients []*Client) error {
+func RunAll(ctx context.Context, clients []*Client) {
 	var wg sync.WaitGroup
-	errs := make([]error, len(clients))
-	for i, c := range clients {
+	for _, c := range clients {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := c.Run(ctx); err != nil {
-				errs[i] = fmt.Errorf("server %q: %w", c.cfg.Name, err)
-			}
+			_ = c.Run(ctx)
 		}()
 	}
 	wg.Wait()
-	return errors.Join(errs...)
 }
 
 func (c *Client) hello(role, sid, path string) []byte {
