@@ -289,10 +289,16 @@ type Client struct {
 	Logging `yaml:",inline"`
 	// Metrics and Pprof are no longer served by the client, which reports
 	// to the server instead; they are accepted so old files still load.
-	Metrics string         `yaml:"metrics"`
-	Pprof   *bool          `yaml:"pprof"`
-	Noise   Noise          `yaml:"noise"`
-	Paths   []PathSpec     `yaml:"paths"`
+	Metrics string `yaml:"metrics"`
+	Pprof   *bool  `yaml:"pprof"`
+	Noise   Noise  `yaml:"noise"`
+	// Paths reach the one server. Use Servers instead to connect to
+	// several servers at once.
+	Paths []PathSpec `yaml:"paths"`
+	// Servers lists servers that share one configuration: the same
+	// server key, the same authorized client key and the same ports.
+	// The client keeps a session and pools to each of them.
+	Servers []ServerSpec   `yaml:"servers"`
 	Pool    ClientPoolSpec `yaml:"pool"`
 	Proxies []ProxySpec    `yaml:"proxies"`
 	Stream  StreamOptions  `yaml:"stream"`
@@ -305,6 +311,12 @@ type Client struct {
 }
 
 func orTrue(b *bool) bool { return b == nil || *b }
+
+// ServerSpec is one server the client connects to.
+type ServerSpec struct {
+	Name  string     `yaml:"name"`
+	Paths []PathSpec `yaml:"paths"`
+}
 
 // PathSpec is one way to reach the server.
 type PathSpec struct {
@@ -384,22 +396,21 @@ func LoadClient(path string) (*Client, error) {
 	return &c, nil
 }
 
-// Build returns the client configuration.
-func (c *Client) Build(log *slog.Logger) (client.Config, error) {
-	var cfg client.Config
+// Build returns one client configuration for each server.
+func (c *Client) Build(log *slog.Logger) ([]client.Config, error) {
 	if c.Metrics != "" || c.Pprof != nil {
 		log.Warn("metrics and pprof are ignored on the client: it reports to the server's metrics, " +
 			"and the server reads its profiles through the tunnel (remote_pprof)")
 	}
 	kp, err := keypair(c.Noise.PrivateKey)
 	if err != nil {
-		return cfg, err
+		return nil, err
 	}
 	pub, err := secure.DecodeKey(c.Noise.ServerPublicKey)
 	if err != nil {
-		return cfg, fmt.Errorf("server_public_key: %w", err)
+		return nil, fmt.Errorf("server_public_key: %w", err)
 	}
-	cfg = client.Config{
+	base := client.Config{
 		Suite:        c.Noise.Cipher,
 		Static:       kp,
 		ServerPublic: pub,
@@ -419,26 +430,55 @@ func (c *Client) Build(log *slog.Logger) (client.Config, error) {
 			DisableReuse:   c.Pool.DisableReuse,
 		},
 	}
-	if len(c.Paths) == 0 {
-		return cfg, errors.New("paths: no paths")
-	}
-	for i, p := range c.Paths {
-		path, err := buildPath(p)
-		if err != nil {
-			return cfg, fmt.Errorf("paths[%d] %q: %w", i, p.Name, err)
-		}
-		cfg.Paths = append(cfg.Paths, path)
-	}
 	for i, p := range c.Proxies {
 		if p.Name == "" || p.Local == "" || p.RemotePort <= 0 {
-			return cfg, fmt.Errorf("proxies[%d]: name, local and remote_port are required", i)
+			return nil, fmt.Errorf("proxies[%d]: name, local and remote_port are required", i)
 		}
-		cfg.Proxies = append(cfg.Proxies, client.Proxy{
+		base.Proxies = append(base.Proxies, client.Proxy{
 			Name: p.Name, Local: p.Local, RemotePort: p.RemotePort,
 			Zstd: p.Zstd.Enabled, ZstdLevel: p.Zstd.Level, DialTimeout: p.DialTimeout,
 		})
 	}
-	return cfg, nil
+
+	servers := c.Servers
+	switch {
+	case len(c.Paths) > 0 && len(servers) > 0:
+		return nil, errors.New("paths and servers are exclusive: put the paths under servers")
+	case len(servers) == 0 && len(c.Paths) == 0:
+		return nil, errors.New("paths: no paths")
+	case len(servers) == 0:
+		servers = []ServerSpec{{Paths: c.Paths}}
+	}
+	seen := map[string]bool{}
+	var out []client.Config
+	for i, s := range servers {
+		where := "paths"
+		if len(c.Servers) > 0 {
+			if s.Name == "" {
+				return nil, fmt.Errorf("servers[%d]: name is required", i)
+			}
+			if seen[s.Name] {
+				return nil, fmt.Errorf("servers[%d]: server %q defined twice", i, s.Name)
+			}
+			seen[s.Name] = true
+			if len(s.Paths) == 0 {
+				return nil, fmt.Errorf("servers[%d] %q: no paths", i, s.Name)
+			}
+			where = fmt.Sprintf("servers[%d] %q: paths", i, s.Name)
+		}
+		cfg := base
+		cfg.Name = s.Name
+		cfg.Proxies = append([]client.Proxy(nil), base.Proxies...)
+		for j, p := range s.Paths {
+			path, err := buildPath(p)
+			if err != nil {
+				return nil, fmt.Errorf("%s[%d] %q: %w", where, j, p.Name, err)
+			}
+			cfg.Paths = append(cfg.Paths, path)
+		}
+		out = append(out, cfg)
+	}
+	return out, nil
 }
 
 func buildPath(p PathSpec) (client.Path, error) {
