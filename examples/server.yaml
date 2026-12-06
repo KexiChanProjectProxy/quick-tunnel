@@ -3,6 +3,19 @@ log_level: info
 metrics: 127.0.0.1:9100   # Prometheus /metrics, for the server and every client, and the /clients admin API
 pprof: true               # default; also serve /debug/pprof and /clients/<name>/debug/pprof
 
+# Push the same metrics to Prometheus (--web.enable-remote-write-receiver)
+# or any remote-write 1.0 receiver, with or without the metrics address.
+# remote_write:
+#   - url: http://prometheus.internal:9090/api/v1/write
+#     # name: prom              # the remote label of qt_remote_write_*; default the URL's host
+#     # interval: 15s           # default 15s
+#     # timeout: 10s            # per request; default 10s or the interval if shorter
+#     # labels: {job: quick-tunnel, instance: <host name>}   # the defaults; "" drops one
+#     # headers: {X-Scope-OrgID: tenant}
+#     # basic_auth: {username: qt, password_file: /etc/quick-tunnel/rw-password}
+#     # bearer_token_file: /etc/quick-tunnel/rw-token
+#     # tls: {ca: /etc/quick-tunnel/ca.pem, cert: ..., key: ..., server_name: ..., insecure: false}
+
 noise:
   private_key: SERVER_PRIVATE_KEY
   cipher: aesgcm          # or chachapoly on CPUs without AES instructions

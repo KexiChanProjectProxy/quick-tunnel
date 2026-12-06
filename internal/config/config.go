@@ -128,10 +128,13 @@ type Server struct {
 	// /debug/pprof/ and /clients/<name>/debug/pprof/.
 	Metrics string `yaml:"metrics"`
 	// Pprof defaults to on; profiles cost nothing until requested.
-	Pprof   *bool        `yaml:"pprof"`
-	Noise   Noise        `yaml:"noise"`
-	Listen  []ListenSpec `yaml:"listen"`
-	Clients []ClientSpec `yaml:"clients"`
+	Pprof *bool `yaml:"pprof"`
+	// RemoteWrite pushes the same metrics to Prometheus remote-write
+	// endpoints, with or without Metrics.
+	RemoteWrite []RemoteWriteSpec `yaml:"remote_write"`
+	Noise       Noise             `yaml:"noise"`
+	Listen      []ListenSpec      `yaml:"listen"`
+	Clients     []ClientSpec      `yaml:"clients"`
 	// ProxyBind is no longer used: each service names its listen address.
 	ProxyBind    string         `yaml:"proxy_bind"`
 	Pool         ServerPoolSpec `yaml:"pool"`
