@@ -143,6 +143,55 @@ sum by (client, proxy, dir) (rate(qt_zstd_raw_bytes_total[5m]))
 rate(qt_client_process_cpu_seconds_total[5m])
 ```
 
+### Pushing to Prometheus
+
+The server can also push the same series to Prometheus with remote write
+1.0, for a Prometheus that cannot reach the server. List one or more targets
+under `remote_write:` (see `examples/server.yaml`); `metrics:` may stay
+empty. Prometheus must run with `--web.enable-remote-write-receiver`, and
+the URL is then `http://<prometheus>:9090/api/v1/write`. VictoriaMetrics,
+Mimir and Thanos Receive take the same requests.
+
+```yaml
+remote_write:
+  - url: http://prometheus.internal:9090/api/v1/write
+    interval: 15s
+    basic_auth: {username: qt, password_file: /etc/quick-tunnel/rw-password}
+```
+
+- Every `interval` the server gathers its registry once and sends it,
+  stamped with that time. Nothing is buffered: a push that fails after its
+  retries (5xx and 429 are retried until the next push is due, other 4xx are
+  not) loses that one point, and counters carry on from their total.
+- A scrape would add `job` and `instance`; remote write adds them as labels
+  instead, `job="quick-tunnel"` and `instance=<host name>` by default. Set
+  them, or add others, under `labels:`. A series' own label wins, and an
+  empty value leaves the label out.
+- When a series goes away, a disconnected client's for example, the next push
+  carries a stale marker for it, so it ends at once as it would after a
+  scrape. When the server stops, it sends stale markers for every series.
+- A push of more than 2000 series is split over several requests.
+- `bearer_token_file` and `basic_auth.password_file` are read on every
+  request, so they can be rotated in place.
+
+| series | what |
+|---|---|
+| `qt_remote_write_pushes_total{remote,result}` | pushes, `ok` or `failed` |
+| `qt_remote_write_samples_total{remote}` | samples accepted, stale markers included |
+| `qt_remote_write_last_success_timestamp_seconds{remote}` | when a push last succeeded |
+
+These series travel in the pushes themselves, so they show failures that
+recover. A server whose pushes stop altogether has its series end instead:
+
+```promql
+# pushes are failing
+increase(qt_remote_write_pushes_total{result="failed"}[5m]) > 0
+# a server stopped pushing; one expression per server you expect
+absent(qt_remote_write_pushes_total{instance="tunnel-1"})
+```
+
+### Profiling
+
 `pprof:` is on by default and serves `/debug/pprof/` for the server process.
 It also serves `/clients/<name>/debug/pprof/`, which reaches that client's
 profiles through the tunnel. Clients allow this unless `remote_pprof: false`.

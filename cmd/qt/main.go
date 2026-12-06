@@ -98,10 +98,21 @@ func runServer(args []string) error {
 		return err
 	}
 	reg := metrics.NewRegistry(srv.Collector())
+	writers, err := c.BuildRemoteWriters(log, reg, "quick-tunnel/"+version)
+	if err != nil {
+		return err
+	}
+	if len(writers) > 0 {
+		reg.MustRegister(metrics.RemoteWriteCollector(writers...))
+	}
 	if err := c.StartMetrics(log, reg, srv.AdminHandler(c.PprofEnabled())); err != nil {
 		return err
 	}
-	return srv.Serve(ctx)
+	wait := config.RunRemoteWriters(ctx, writers)
+	err = srv.Serve(ctx)
+	cancel() // Serve can end on its own; stop the writers either way
+	wait()
+	return err
 }
 
 func runClient(args []string) error {

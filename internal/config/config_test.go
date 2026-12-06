@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/client"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/compress"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/secure"
@@ -157,6 +159,48 @@ func TestServerServices(t *testing.T) {
 		"bad listen":    client + "    services: [{name: ssh, listen: nope}]\n",
 	} {
 		if err := build(body); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestRemoteWrite(t *testing.T) {
+	build := func(body string) (int, error) {
+		p := filepath.Join(t.TempDir(), "s.yaml")
+		_ = os.WriteFile(p, []byte(body), 0o600)
+		c, err := LoadServer(p)
+		if err != nil {
+			return 0, err
+		}
+		ws, err := c.BuildRemoteWriters(slog.Default(), prometheus.NewRegistry(), "qt/test")
+		return len(ws), err
+	}
+	n, err := build(`remote_write:
+  - url: http://127.0.0.1:9090/api/v1/write
+  - name: vm
+    url: https://vm.example.com/api/v1/write
+    interval: 30s
+    timeout: 5s
+    labels: {job: tunnel, instance: "", env: prod}
+    headers: {X-Scope-OrgID: t1}
+    basic_auth: {username: u, password_file: /run/secrets/pw}
+    tls: {server_name: vm.internal, insecure: true}
+`)
+	if err != nil || n != 2 {
+		t.Fatalf("%d writers, %v", n, err)
+	}
+	for name, body := range map[string]string{
+		"no url":         "remote_write: [{interval: 1s}]\n",
+		"bad scheme":     "remote_write: [{url: 'ftp://x/'}]\n",
+		"same name":      "remote_write: [{url: 'http://a/w'}, {url: 'http://a/w'}]\n",
+		"two auths":      "remote_write: [{url: 'http://a/w', bearer_token: t, basic_auth: {username: u}}]\n",
+		"no username":    "remote_write: [{url: 'http://a/w', basic_auth: {password: p}}]\n",
+		"bad label":      "remote_write: [{url: 'http://a/w', labels: {a-b: c}}]\n",
+		"cert sans key":  "remote_write: [{url: 'http://a/w', tls: {cert: /x}}]\n",
+		"unknown field":  "remote_write: [{url: 'http://a/w', interva: 1s}]\n",
+		"negative every": "remote_write: [{url: 'http://a/w', interval: -1s}]\n",
+	} {
+		if _, err := build(body); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
