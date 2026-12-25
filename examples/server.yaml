@@ -45,6 +45,8 @@ clients:
         listen: 0.0.0.0:2222
       - name: intranet-web
         listen: 127.0.0.1:10080
+      - name: lan             # a socks5h proxy on the client
+        listen: 127.0.0.1:1080
 
 pool:
   open_timeout: 10s       # how long a user connection waits for a work connection

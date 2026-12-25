@@ -422,6 +422,23 @@ func (w *cwork) serve(serial uint32, ob proto.OpenBody, log *slog.Logger) bool {
 	} else if px == nil {
 		status = proto.AckNoProxy
 		log.Warn("OPEN for an unknown proxy", "proxy", ob.Proxy)
+	} else if px.Socks != nil {
+		// The session runs inside the stream: the user's SOCKS5 handshake
+		// arrives as stream data, so the stream is accepted at once.
+		pc := p.ss.c.proxyStats[px.Name]
+		lc := px.Socks.Serve(p.ss.ctx, func(target string, err error) {
+			if err != nil {
+				pc.localFails.Add(1)
+				log.Debug("socks5 connect failed", "proxy", px.Name, "target", target, "err", err)
+			} else {
+				log.Debug("socks5 connected", "proxy", px.Name, "target", target)
+			}
+		})
+		local = lc
+		opts := p.ss.c.cfg.Stream
+		opts.Zstd, opts.Level = px.Zstd, px.ZstdLevel
+		opts.Stats = &pc.stream
+		relayLocal = func() stream.Result { return stream.Relay(w.Conn, serial, lc, opts) }
 	} else {
 		pc := p.ss.c.proxyStats[px.Name]
 		lc, err := p.ss.dialLocal(p.ss.ctx, px)

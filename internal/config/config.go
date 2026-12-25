@@ -21,6 +21,7 @@ import (
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/metrics"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/secure"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/server"
+	"github.com/KexiChanProjectProxy/quick-tunnel/internal/socks5"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/stream"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/transport"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/transport/httpupgrade"
@@ -316,6 +317,18 @@ type Client struct {
 	// ReportStats sends the server this client's resource use and pool
 	// state for its metrics; on unless set to false.
 	ReportStats *bool `yaml:"report_stats"`
+	// DNSCache tunes the cache that socks5h proxies resolve names through,
+	// one for the whole process.
+	DNSCache DNSCacheSpec `yaml:"dns_cache"`
+}
+
+// DNSCacheSpec tunes the client's DNS cache. A negative ttl or negative_ttl
+// turns that kind of caching off.
+type DNSCacheSpec struct {
+	TTL           time.Duration `yaml:"ttl"`
+	NegativeTTL   time.Duration `yaml:"negative_ttl"`
+	Size          int           `yaml:"size"`
+	LookupTimeout time.Duration `yaml:"lookup_timeout"`
 }
 
 func orTrue(b *bool) bool { return b == nil || *b }
@@ -361,14 +374,37 @@ type ClientPoolSpec struct {
 // ProxySpec is one exposed local service. The server's service of the same
 // name decides where it listens.
 type ProxySpec struct {
-	Name  string `yaml:"name"`
+	Name string `yaml:"name"`
+	// Type is "tcp", the default, which forwards every connection to Local,
+	// or "socks5h" (also "socks5"), which makes the proxy a SOCKS5 server
+	// whose targets this client resolves and connects to.
+	Type  string `yaml:"type"`
 	Local string `yaml:"local"`
+	// Users require username/password authentication of a socks5h proxy.
+	Users []SocksUser `yaml:"users"`
+	// HandshakeTimeout bounds a socks5h session's handshake.
+	HandshakeTimeout time.Duration `yaml:"handshake_timeout"`
 	// RemotePort is no longer used and is accepted so old files still
 	// load: the server decides the address.
 	RemotePort  int           `yaml:"remote_port"`
 	Zstd        ZstdSetting   `yaml:"zstd"`
 	DialTimeout time.Duration `yaml:"dial_timeout"`
 }
+
+// SocksUser is one username and password of a socks5h proxy. The password
+// is given inline or, with password_file, read from a file.
+type SocksUser struct {
+	Username     string `yaml:"username"`
+	Password     string `yaml:"password"`
+	PasswordFile string `yaml:"password_file"`
+}
+
+// Proxy types.
+const (
+	ProxyTCP     = "tcp"
+	ProxySocks5h = "socks5h"
+	ProxySocks5  = "socks5"
+)
 
 // ZstdSetting is false, true, or a level name in YAML.
 type ZstdSetting struct {
@@ -441,18 +477,53 @@ func (c *Client) Build(log *slog.Logger) ([]client.Config, error) {
 			DisableReuse:   c.Pool.DisableReuse,
 		},
 	}
+	var cache *socks5.Cache
 	for i, p := range c.Proxies {
-		if p.Name == "" || p.Local == "" {
-			return nil, fmt.Errorf("proxies[%d]: name and local are required", i)
+		if p.Name == "" {
+			return nil, fmt.Errorf("proxies[%d]: name is required", i)
 		}
 		if p.RemotePort != 0 {
 			log.Warn("remote_port is ignored: the server's services decide where each proxy listens",
 				"proxy", p.Name, "remote_port", p.RemotePort)
 		}
-		base.Proxies = append(base.Proxies, client.Proxy{
+		px := client.Proxy{
 			Name: p.Name, Local: p.Local,
 			Zstd: p.Zstd.Enabled, ZstdLevel: p.Zstd.Level, DialTimeout: p.DialTimeout,
-		})
+		}
+		switch strings.ToLower(p.Type) {
+		case "", ProxyTCP:
+			if p.Local == "" {
+				return nil, fmt.Errorf("proxies[%d] %q: local is required", i, p.Name)
+			}
+			if len(p.Users) > 0 || p.HandshakeTimeout != 0 {
+				return nil, fmt.Errorf("proxies[%d] %q: users and handshake_timeout need type socks5h", i, p.Name)
+			}
+		case ProxySocks5h, ProxySocks5:
+			if p.Local != "" {
+				return nil, fmt.Errorf("proxies[%d] %q: a socks5h proxy has no local address: "+
+					"each user names its own target", i, p.Name)
+			}
+			users, err := socksUsers(p.Users)
+			if err != nil {
+				return nil, fmt.Errorf("proxies[%d] %q: %w", i, p.Name, err)
+			}
+			if cache == nil {
+				cache = socks5.NewCache(socks5.CacheOptions{
+					TTL: c.DNSCache.TTL, NegativeTTL: c.DNSCache.NegativeTTL,
+					Size: c.DNSCache.Size, LookupTimeout: c.DNSCache.LookupTimeout,
+				})
+			}
+			px.Socks = &socks5.Server{
+				Users: users, Cache: cache, DialTimeout: p.DialTimeout, HandshakeTimeout: p.HandshakeTimeout,
+			}
+			if len(users) == 0 {
+				log.Warn("socks5h proxy without users: anyone who reaches the server's listen address "+
+					"can connect to any host this client reaches", "proxy", p.Name)
+			}
+		default:
+			return nil, fmt.Errorf("proxies[%d] %q: unknown type %q (want tcp or socks5h)", i, p.Name, p.Type)
+		}
+		base.Proxies = append(base.Proxies, px)
 	}
 
 	servers := c.Servers
@@ -494,6 +565,36 @@ func (c *Client) Build(log *slog.Logger) ([]client.Config, error) {
 		out = append(out, cfg)
 	}
 	return out, nil
+}
+
+func socksUsers(specs []SocksUser) (map[string]string, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	users := map[string]string{}
+	for j, u := range specs {
+		pass := u.Password
+		if u.PasswordFile != "" {
+			if pass != "" {
+				return nil, fmt.Errorf("users[%d]: password and password_file are exclusive", j)
+			}
+			b, err := os.ReadFile(u.PasswordFile)
+			if err != nil {
+				return nil, fmt.Errorf("users[%d]: %w", j, err)
+			}
+			pass = strings.TrimRight(string(b), "\r\n")
+		}
+		// RFC 1929 carries each in one length byte, and an empty one
+		// cannot be told from a missing one.
+		if len(u.Username) == 0 || len(u.Username) > 255 || len(pass) == 0 || len(pass) > 255 {
+			return nil, fmt.Errorf("users[%d]: username and password must be 1 to 255 bytes", j)
+		}
+		if _, dup := users[u.Username]; dup {
+			return nil, fmt.Errorf("users[%d]: user %q defined twice", j, u.Username)
+		}
+		users[u.Username] = pass
+	}
+	return users, nil
 }
 
 func buildPath(p PathSpec) (client.Path, error) {
