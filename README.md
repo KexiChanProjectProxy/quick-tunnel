@@ -73,7 +73,9 @@ A proxy with `type: socks5h` and no `local` address makes the client a SOCKS5 se
 proxies:
   - name: lan
     type: socks5h
-    users: [{username: alice, password_file: /etc/quick-tunnel/socks-alice}]
+    users:
+      - {username: alice, password: s3cret}                          # inline
+      - {username: bob, password_file: /etc/quick-tunnel/socks-bob}  # or from a file
 ```
 
 ```sh
@@ -86,6 +88,7 @@ curl --proxy socks5h://alice:PASSWORD@tunnel.example.com:1080 http://wiki.intern
   `socks5h://` clients send names;
   `socks5://` clients resolve on the user's side and send addresses, which the client connects to as they are.
 - With `users`, the client requires username/password authentication (RFC 1929); without, it requires none and warns at start.
+  Each password is written inline as `password` or read from `password_file`, once at start, without its trailing newline.
   Either way, anyone authenticated reaches every host and port the client can reach.
   SOCKS5 sends the credentials in the clear between the user and the server,
   so keep the service address on a private network or loopback when that matters.
