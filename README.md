@@ -34,6 +34,9 @@ forwards each user connection to that service through the tunnel.
   connection and listen on no port. The server can also profile clients
   through the tunnel.
 
+- **SOCKS5 on the client side**: a proxy of `type: socks5h` makes the server's service address a SOCKS5 server whose targets the client resolves and connects to,
+  so users reach any host of the private network by its internal name.
+
 There is no UDP support.
 
 ## Quick start
@@ -61,6 +64,38 @@ The pool and proxy settings apply to each server separately, so `max_conns` and 
 Each server reports this client under the name it knows the client by.
 Its pool and per-proxy figures cover only the connections and streams that server carried,
 while the process figures (CPU, memory, Go runtime, zstd codec pools) are the whole client process and are the same on every server.
+
+### SOCKS5
+
+A proxy with `type: socks5h` and no `local` address makes the client a SOCKS5 server (RFC 1928) behind the server's service address:
+
+```yaml
+proxies:
+  - name: lan
+    type: socks5h
+    users: [{username: alice, password_file: /etc/quick-tunnel/socks-alice}]
+```
+
+```sh
+curl --proxy socks5h://alice:PASSWORD@tunnel.example.com:1080 http://wiki.internal/
+```
+
+- Only CONNECT is served; BIND and UDP ASSOCIATE are refused with "command not supported".
+  Targets may be IPv4, IPv6 or domain names.
+- Domain names are resolved by the client, inside the private network.
+  `socks5h://` clients send names;
+  `socks5://` clients resolve on the user's side and send addresses, which the client connects to as they are.
+- With `users`, the client requires username/password authentication (RFC 1929); without, it requires none and warns at start.
+  Either way, anyone authenticated reaches every host and port the client can reach.
+  SOCKS5 sends the credentials in the clear between the user and the server,
+  so keep the service address on a private network or loopback when that matters.
+- Each name's answer is cached for `dns_cache.ttl` (1m), and "no such host" for `negative_ttl` (5s); timeouts and other failures are not cached.
+  Concurrent lookups of one name share one query, and a name none of whose addresses answered is looked up again next time.
+- With several addresses, the client tries them in order, and the other address family in parallel after 300 ms (RFC 8305).
+- A refused request gets its reply code (host unreachable, connection refused and so on), and the stream ends cleanly, so its work connection is reused.
+  Early data sent with the request is passed on.
+- `qt_client_local_dial_failures_total{proxy}` counts the targets that could not be resolved or reached.
+  Run with `log_level: debug` to log each target.
 
 ## How it works
 

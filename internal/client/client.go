@@ -24,6 +24,7 @@ import (
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/pipe"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/proto"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/secure"
+	"github.com/KexiChanProjectProxy/quick-tunnel/internal/socks5"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/stream"
 	"github.com/KexiChanProjectProxy/quick-tunnel/internal/transport"
 )
@@ -40,8 +41,12 @@ type Path struct {
 // Proxy is a local service the client exposes through the server. The
 // server's configuration decides where it listens for the proxy's name.
 type Proxy struct {
-	Name        string
-	Local       string
+	Name string
+	// Local is the address each stream is forwarded to, unless Socks is set.
+	Local string
+	// Socks, when not nil, makes the proxy a SOCKS5 server: each stream is a
+	// SOCKS5 session whose target this client resolves and connects to.
+	Socks       *socks5.Server
 	Zstd        bool
 	ZstdLevel   compress.Level
 	DialTimeout time.Duration
@@ -185,6 +190,9 @@ func New(cfg Config) (*Client, error) {
 		px := &cfg.Proxies[i]
 		if px.DialTimeout <= 0 {
 			px.DialTimeout = DefaultDialTimeout
+		}
+		if px.Socks == nil && px.Local == "" {
+			return nil, fmt.Errorf("client: proxy %q has neither a local address nor socks", px.Name)
 		}
 		if _, dup := c.proxies[px.Name]; dup {
 			return nil, fmt.Errorf("client: proxy %q defined twice", px.Name)

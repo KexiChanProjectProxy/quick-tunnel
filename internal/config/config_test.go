@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 
@@ -42,7 +43,7 @@ func TestExamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sc.Clients) != 1 || len(sc.Clients[0].Services) != 2 || sc.Clients[0].Services[1].Listen != "127.0.0.1:10080" {
+	if len(sc.Clients) != 1 || len(sc.Clients[0].Services) != 3 || sc.Clients[0].Services[1].Listen != "127.0.0.1:10080" {
 		t.Fatalf("clients: %+v", sc.Clients)
 	}
 	sc.Listen[1].TLS = nil // the example certificate files do not exist here
@@ -71,6 +72,9 @@ func TestExamples(t *testing.T) {
 	}
 	if p := ccfg.Proxies[1]; !p.Zstd || p.ZstdLevel != compress.LevelFastest || ccfg.Proxies[0].Zstd {
 		t.Fatalf("proxies: %+v", ccfg.Proxies)
+	}
+	if p := ccfg.Proxies[2]; p.Socks == nil || p.Socks.Users["alice"] == "" {
+		t.Fatalf("socks proxy: %+v", p)
 	}
 }
 
@@ -201,6 +205,67 @@ func TestRemoteWrite(t *testing.T) {
 		"negative every": "remote_write: [{url: 'http://a/w', interval: -1s}]\n",
 	} {
 		if _, err := build(body); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestSocksProxies(t *testing.T) {
+	sk, _ := secure.GenerateKeypair()
+	ck, _ := secure.GenerateKeypair()
+	dir := t.TempDir()
+	pwFile := filepath.Join(dir, "pw")
+	_ = os.WriteFile(pwFile, []byte("from-file\n"), 0o600)
+	load := func(body string) ([]client.Config, error) {
+		p := filepath.Join(dir, "c.yaml")
+		_ = os.WriteFile(p, []byte("noise:\n  private_key: "+secure.EncodeKey(ck.Private)+
+			"\n  server_public_key: "+secure.EncodeKey(sk.Public)+
+			"\nservers: [{name: a, paths: [{addr: a:1}]}, {name: b, paths: [{addr: b:1}]}]\n"+body), 0o600)
+		c, err := LoadClient(p)
+		if err != nil {
+			return nil, err
+		}
+		return c.Build(slog.Default())
+	}
+
+	cfgs, err := load(`dns_cache: {ttl: 30s, negative_ttl: -1s, size: 100}
+proxies:
+  - {name: ssh, local: 127.0.0.1:22}
+  - name: lan
+    type: socks5h
+    dial_timeout: 2s
+    users:
+      - {username: alice, password: secret}
+      - {username: bob, password_file: ` + pwFile + `}
+  - {name: lan2, type: SOCKS5}
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := cfgs[0].Proxies, cfgs[1].Proxies
+	if a[0].Socks != nil || a[1].Socks == nil || a[2].Socks == nil {
+		t.Fatalf("proxies: %+v", a)
+	}
+	s := a[1].Socks
+	if s.Users["alice"] != "secret" || s.Users["bob"] != "from-file" || s.DialTimeout != 2*time.Second {
+		t.Fatalf("socks: %+v", s)
+	}
+	if s.Cache == nil || s.Cache != a[2].Socks.Cache || b[1].Socks.Cache != s.Cache {
+		t.Fatal("the proxies of every server do not share one DNS cache")
+	}
+
+	for name, body := range map[string]string{
+		"socks with local":  "proxies: [{name: x, type: socks5h, local: 127.0.0.1:1}]\n",
+		"tcp without local": "proxies: [{name: x}]\n",
+		"users on tcp":      "proxies: [{name: x, local: a:1, users: [{username: u, password: p}]}]\n",
+		"unknown type":      "proxies: [{name: x, type: http}]\n",
+		"empty password":    "proxies: [{name: x, type: socks5h, users: [{username: u}]}]\n",
+		"both passwords":    "proxies: [{name: x, type: socks5h, users: [{username: u, password: p, password_file: " + pwFile + "}]}]\n",
+		"duplicate user":    "proxies: [{name: x, type: socks5h, users: [{username: u, password: p}, {username: u, password: q}]}]\n",
+		"long username":     "proxies: [{name: x, type: socks5h, users: [{username: " + strings.Repeat("u", 256) + ", password: p}]}]\n",
+		"missing pw file":   "proxies: [{name: x, type: socks5h, users: [{username: u, password_file: /nonexistent}]}]\n",
+	} {
+		if _, err := load(body); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}

@@ -65,3 +65,21 @@ proxies:
     local: 10.0.0.5:80
     zstd: fastest             # true, false, fastest, default or better
     dial_timeout: 3s
+  # A SOCKS5 server for users of the server's service address: each user
+  # names its own target, and this client resolves the name (socks5h) and
+  # connects to it. Only CONNECT is supported. Without users anyone who
+  # reaches the service address reaches everything this client can.
+  - name: lan
+    type: socks5h             # tcp (the default) or socks5h
+    users:                    # optional username/password (RFC 1929)
+      - username: alice
+        password: change-me   # or password_file: /etc/quick-tunnel/socks-alice
+    dial_timeout: 5s          # resolving and connecting to the target
+    # handshake_timeout: 10s  # from the stream's start to its CONNECT request
+
+# The DNS cache of socks5h proxies, shared by every proxy and server.
+# dns_cache:
+#   ttl: 1m                   # every answer; the system resolver gives no TTLs
+#   negative_ttl: 5s          # "no such host"; failures such as timeouts are not cached
+#   size: 4096                # names kept, least recently used dropped first
+#   lookup_timeout: 10s
